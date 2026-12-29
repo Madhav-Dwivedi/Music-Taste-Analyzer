@@ -25,8 +25,8 @@ from utils import (
 TASK_NAME = "MusicTasteAnalyzer_WeeklyRefresh"
 VALID_DAYS = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_PLAYLIST_URL_RE = re.compile(r"playlist/([A-Za-z0-9]{10,40})")
-_PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9]{10,40}$")
+_PLAYLIST_URL_RE = re.compile(r"(?:playlist/|[?&]list=)([A-Za-z0-9_-]{10,64})")
+_PLAIN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,64}$")
 
 
 def _utc_now_iso() -> str:
@@ -65,13 +65,18 @@ def _run_stage_script(
     cmd = [sys.executable, script_abs, *(extra_args or [])]
     if log_cb:
         log_cb(f"Running automation step: {script_rel_path}")
-    proc = runner(
-        cmd,
-        cwd=BASE_DIR,
-        capture_output=True,
-        text=True,
-        shell=False,
-    )
+    run_kwargs = {
+        "cwd": BASE_DIR,
+        "capture_output": True,
+        "text": True,
+        "shell": False,
+    }
+    if subprocess_run is None:
+        env = os.environ.copy()
+        env["MTA_HEADLESS"] = "1"
+        run_kwargs["env"] = env
+        run_kwargs["timeout"] = 1800
+    proc = runner(cmd, **run_kwargs)
     if proc.returncode != 0:
         stderr_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
         raise RuntimeError(
@@ -130,9 +135,9 @@ def run_weekly_refresh(
             avoid_art = prefs.get("avoid_artists") or []
             avoid_gen = prefs.get("avoid_genres") or []
             if avoid_art:
-                cluster_args.extend(["--avoid-artists", ",".join(avoid_art)])
+                cluster_args.append(f"--avoid-artists={','.join(avoid_art)}")
             if avoid_gen:
-                cluster_args.extend(["--avoid-genres", ",".join(avoid_gen)])
+                cluster_args.append(f"--avoid-genres={','.join(avoid_gen)}")
             _run_stage_script(
                 os.path.join("02_Vector_Core", "taste_clusterer.py"),
                 extra_args=cluster_args,
@@ -179,8 +184,10 @@ def run_weekly_refresh(
                 privacy="PUBLIC" if public_export else "PRIVATE",
                 target_playlist_id=target_id or None,
             )
-            exported_url = str((yt_res or {}).get("url") or "")
-            resolved_target_id = str((yt_res or {}).get("playlist_id") or target_id)
+            if not isinstance(yt_res, dict) or not (yt_res.get("playlist_id") or yt_res.get("url")):
+                raise RuntimeError("YouTube Music export failed. Ensure YTM credentials are valid.")
+            exported_url = str(yt_res.get("url") or "")
+            resolved_target_id = str(yt_res.get("playlist_id") or target_id)
         else:
             export_result = session.export_playlist(
                 public=public_export,
@@ -277,7 +284,10 @@ def register_windows_task(
 
     runner = runner_fn or subprocess.run
     cmd = _build_schtasks_command(day, cleaned_time)
-    proc = runner(cmd, capture_output=True, text=True, shell=False)
+    kw = {"capture_output": True, "text": True, "shell": False}
+    if runner_fn is None:
+        kw["timeout"] = 30
+    proc = runner(cmd, **kw)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()
         return {
@@ -316,7 +326,10 @@ def remove_windows_task(runner_fn=None) -> dict:
 
     runner = runner_fn or subprocess.run
     cmd = ["schtasks.exe", "/Delete", "/TN", TASK_NAME, "/F"]
-    proc = runner(cmd, capture_output=True, text=True, shell=False)
+    kw = {"capture_output": True, "text": True, "shell": False}
+    if runner_fn is None:
+        kw["timeout"] = 30
+    proc = runner(cmd, **kw)
     stderr_lower = (proc.stderr or proc.stdout or "").lower()
     not_found = "cannot find" in stderr_lower or "does not exist" in stderr_lower
     if proc.returncode != 0 and not not_found:
@@ -347,7 +360,10 @@ def query_windows_task(runner_fn=None) -> dict:
 
     runner = runner_fn or subprocess.run
     cmd = ["schtasks.exe", "/Query", "/TN", TASK_NAME, "/FO", "LIST"]
-    proc = runner(cmd, capture_output=True, text=True, shell=False)
+    kw = {"capture_output": True, "text": True, "shell": False}
+    if runner_fn is None:
+        kw["timeout"] = 30
+    proc = runner(cmd, **kw)
     if proc.returncode != 0:
         return {
             "supported": True,

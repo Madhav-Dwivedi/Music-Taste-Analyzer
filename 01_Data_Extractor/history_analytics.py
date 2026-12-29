@@ -1,24 +1,26 @@
 import math
 import os
 import sys
+import threading
 from datetime import datetime, timezone
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from utils import (
-    get_disliked_sets,
+from core.io_utils import load_json_safe
+from core.playlist_utils import (
     get_track_fingerprint,
     is_real_audio_features,
     is_valid_spotify_id,
-    load_json_safe,
     matches_avoided_artist,
     matches_avoided_genre,
     normalize_avoid_list,
     parse_spotify_timestamp,
 )
+from core.preferences import get_disliked_sets
 
+_ANALYTICS_CACHE_LOCK = threading.Lock()
 _ANALYTICS_CACHE = {
     "sig": None,
     "data": None,
@@ -34,18 +36,11 @@ def _file_sig(path):
 
 
 def _fast_year_hour(ts_str):
-    """Fast-path year/hour extraction for canonical ISO timestamps with fallback parser."""
-    if isinstance(ts_str, str) and len(ts_str) >= 13 and ts_str[4] == "-" and ts_str[10] in ("T", " "):
-        try:
-            year = int(ts_str[:4])
-            hour = int(ts_str[11:13])
-            if 1990 <= year <= 2100 and 0 <= hour <= 23:
-                return year, hour
-        except ValueError:
-            pass
+    """Extract calendar year and local-timezone hour (0-23) for listening clock accuracy."""
     dt = parse_spotify_timestamp(ts_str)
     if dt is not None:
-        return dt.year, dt.hour
+        local_dt = dt.astimezone()
+        return local_dt.year, local_dt.hour
     return None, None
 
 
@@ -55,8 +50,12 @@ def _load_telemetry_and_genres(s1_dir, s2_dir):
     profile = load_json_safe(os.path.join(s1_dir, "user_music_profile.json"), default={}) or {}
 
     af_lookup = {}
+    af_by_fp = {}
     for tid, af in rb_cache.items():
         if is_real_audio_features(af):
+            af_lookup[str(tid)] = af
+    for tid, af in (profile.get("audio_features") or {}).items():
+        if str(tid) not in af_lookup and is_real_audio_features(af):
             af_lookup[str(tid)] = af
 
     genres_by_tid = {}
@@ -68,6 +67,11 @@ def _load_telemetry_and_genres(s1_dir, s2_dir):
         af = info.get("audio_features")
         if str(tid) not in af_lookup and is_real_audio_features(af):
             af_lookup[str(tid)] = af
+        resolved_af = af_lookup.get(str(tid))
+        if resolved_af:
+            fp = get_track_fingerprint(info.get("name", ""), info.get("artist_list") or info.get("artists", ""))
+            if fp:
+                af_by_fp.setdefault(fp, resolved_af)
         for alt in info.get("alt_ids") or []:
             genres_by_tid.setdefault(str(alt), info.get("genres", ""))
             if str(alt) not in af_lookup and is_real_audio_features(af):
@@ -79,7 +83,21 @@ def _load_telemetry_and_genres(s1_dir, s2_dir):
             if isinstance(art, dict) and art.get("name") and art.get("genres"):
                 genres_by_artist[art["name"].strip().lower()] = ", ".join(art["genres"])
 
-    return af_lookup, genres_by_tid, genres_by_artist
+    recent_active_ids = set()
+    recent_active_fps = set()
+    for t in (profile.get("tracks") or {}).get("short_term") or []:
+        if isinstance(t, dict) and t.get("id"):
+            recent_active_ids.add(str(t["id"]))
+            arts = [a.get("name") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            recent_active_fps.add(get_track_fingerprint(t.get("name", ""), arts))
+    for entry in profile.get("recently_played") or []:
+        tr = entry.get("track") if isinstance(entry, dict) else None
+        if isinstance(tr, dict) and tr.get("id"):
+            recent_active_ids.add(str(tr["id"]))
+            arts = [a.get("name") for a in (tr.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            recent_active_fps.add(get_track_fingerprint(tr.get("name", ""), arts))
+
+    return af_lookup, af_by_fp, genres_by_tid, genres_by_artist, recent_active_ids, recent_active_fps
 
 
 def compute_history_analytics(stage1_dir=None, stage2_dir=None, force=False):
@@ -90,11 +108,14 @@ def compute_history_analytics(stage1_dir=None, stage2_dir=None, force=False):
     stats_path = os.path.join(s1_dir, "extended_history_stats.json")
     rb_path = os.path.join(s1_dir, ".reccobeats_cache.json")
     meta_path = os.path.join(s2_dir, "track_metadata.json")
+    profile_path = os.path.join(s1_dir, "user_music_profile.json")
 
     use_global_cache = stage1_dir is None and stage2_dir is None
-    sig = (_file_sig(stats_path), _file_sig(rb_path), _file_sig(meta_path))
-    if use_global_cache and not force and _ANALYTICS_CACHE["sig"] == sig and _ANALYTICS_CACHE["data"] is not None:
-        return _ANALYTICS_CACHE["data"]
+    sig = (_file_sig(stats_path), _file_sig(rb_path), _file_sig(meta_path), _file_sig(profile_path))
+    if use_global_cache and not force:
+        with _ANALYTICS_CACHE_LOCK:
+            if _ANALYTICS_CACHE["sig"] == sig and _ANALYTICS_CACHE["data"] is not None:
+                return _ANALYTICS_CACHE["data"]
 
     history = load_json_safe(stats_path)
     if not isinstance(history, dict) or not history:
@@ -116,11 +137,12 @@ def compute_history_analytics(stage1_dir=None, stage2_dir=None, force=False):
             "most_skipped": [],
         }
         if use_global_cache:
-            _ANALYTICS_CACHE["sig"] = sig
-            _ANALYTICS_CACHE["data"] = empty_res
+            with _ANALYTICS_CACHE_LOCK:
+                _ANALYTICS_CACHE["sig"] = sig
+                _ANALYTICS_CACHE["data"] = empty_res
         return empty_res
 
-    af_lookup, _, _ = _load_telemetry_and_genres(s1_dir, s2_dir)
+    af_lookup, af_by_fp, _, _, _, _ = _load_telemetry_and_genres(s1_dir, s2_dir)
 
     total_plays = 0
     total_skips = 0
@@ -160,7 +182,8 @@ def compute_history_analytics(stage1_dir=None, stage2_dir=None, force=False):
 
         tid_str = str(key)
         valid_tid = tid_str if is_valid_spotify_id(tid_str) else None
-        af = af_lookup.get(tid_str) or {}
+        fp = rec.get("fingerprint") or get_track_fingerprint(t_name, a_name)
+        af = af_lookup.get(tid_str) or af_by_fp.get(fp) or {}
         bpm = af.get("bpm") if is_real_audio_features(af) else None
         energy = af.get("energy") if is_real_audio_features(af) else None
         valence = af.get("valence") if is_real_audio_features(af) else None
@@ -308,8 +331,9 @@ def compute_history_analytics(stage1_dir=None, stage2_dir=None, force=False):
     }
 
     if use_global_cache:
-        _ANALYTICS_CACHE["sig"] = sig
-        _ANALYTICS_CACHE["data"] = result
+        with _ANALYTICS_CACHE_LOCK:
+            _ANALYTICS_CACHE["sig"] = sig
+            _ANALYTICS_CACHE["data"] = result
     return result
 
 
@@ -330,7 +354,9 @@ def find_forgotten_favorites(
     if not isinstance(history, dict) or not history:
         return []
 
-    af_lookup, genres_by_tid, genres_by_artist = _load_telemetry_and_genres(s1_dir, s2_dir)
+    af_lookup, af_by_fp, genres_by_tid, genres_by_artist, recent_active_ids, recent_active_fps = (
+        _load_telemetry_and_genres(s1_dir, s2_dir)
+    )
     disliked_ids, disliked_fps = get_disliked_sets()
     avoid_art_list = normalize_avoid_list(avoid_artists)
     avoid_gen_list = normalize_avoid_list(avoid_genres)
@@ -357,7 +383,10 @@ def find_forgotten_favorites(
         t_name = rec.get("track_name") or "Unknown"
         a_name = rec.get("artist_name") or "Unknown"
         tid_str = str(key)
-        if tid_str in disliked_ids or get_track_fingerprint(t_name, a_name) in disliked_fps:
+        fp = rec.get("fingerprint") or get_track_fingerprint(t_name, a_name)
+        if tid_str in recent_active_ids or fp in recent_active_fps:
+            continue
+        if tid_str in disliked_ids or fp in disliked_fps:
             continue
         if matches_avoided_artist(a_name, avoid_art_list):
             continue
@@ -369,7 +398,7 @@ def find_forgotten_favorites(
         hours = ms / (1000.0 * 60.0 * 60.0)
         score = hours * math.log1p(plays)
         valid_tid = tid_str if is_valid_spotify_id(tid_str) else None
-        af = af_lookup.get(tid_str) or {}
+        af = af_lookup.get(tid_str) or af_by_fp.get(fp) or {}
         real_af = af if is_real_audio_features(af) else {}
 
         candidates.append(

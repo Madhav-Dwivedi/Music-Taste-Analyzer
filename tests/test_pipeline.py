@@ -245,7 +245,8 @@ class TestHistoryImporter(unittest.TestCase):
             self.assertEqual(summary["video_files_skipped"], 1)
             self.assertEqual(summary["invalid_files"], 1)
             self.assertEqual(summary["skips_filtered"], 2)
-            self.assertEqual(len(agg), 1)
+            # Both the played track AND the skip-only track are retained so skip penalties see 100%-skip tracks
+            self.assertEqual(len(agg), 2)
             rec = agg["4cOdK2wGLETKBW3PvgPWqT"]
             self.assertEqual(rec["play_count"], 2)
             self.assertEqual(rec["skip_count"], 1)

@@ -1,3 +1,4 @@
+import argparse
 import datetime
 import json
 import os
@@ -40,7 +41,7 @@ SCOPES = [
 ]
 
 
-def authenticate_spotify():
+def authenticate_spotify(non_interactive=False):
     print("\n[1/4] Authenticating with Spotify via PKCE...")
     client_id = get_spotify_client_id()
     if not client_id:
@@ -48,15 +49,24 @@ def authenticate_spotify():
             "Missing Spotify Client ID. Set SPOTIFY_CLIENT_ID in config.py / env or create .spotify_client_id."
         )
 
+    headless = bool(non_interactive) or str(os.environ.get("MTA_HEADLESS", "")).strip().lower() in ("1", "true", "yes")
     cache_file = os.path.join(ROOT_DIR, ".cache")
     auth_manager = SpotifyPKCE(
         client_id=client_id,
         redirect_uri=config.SPOTIFY_REDIRECT_URI,
         scope=" ".join(SCOPES),
         cache_path=cache_file,
-        open_browser=True,
+        open_browser=not headless,
         requests_timeout=15,
     )
+
+    if headless:
+        token_info = auth_manager.get_cached_token()
+        if not token_info:
+            raise RuntimeError(
+                "Headless Spotify sync aborted: no valid cached OAuth token in .cache. "
+                "Re-authenticate interactively in the Web Studio first."
+            )
 
     sp = spotipy.Spotify(
         auth_manager=auth_manager,
@@ -67,6 +77,11 @@ def authenticate_spotify():
     )
 
     user = sp.current_user()
+    if os.path.exists(cache_file):
+        try:
+            os.chmod(cache_file, 0o600)
+        except OSError:
+            pass
     print(f"✅ Successfully authenticated as: {user.get('display_name') or user['id']}")
     return sp, user
 
@@ -106,7 +121,7 @@ def normalize_track(track, genre_lookup=None):
     norm_artists = [na for na in (normalize_artist(a, genre_lookup=genre_lookup) for a in raw_artists) if na]
     raw_pop = track.get("popularity")
 
-    return {
+    out = {
         "id": tid,
         "uri": track.get("uri") or f"spotify:track:{tid}",
         "name": name,
@@ -121,6 +136,9 @@ def normalize_track(track, genre_lookup=None):
         "popularity": int(raw_pop) if isinstance(raw_pop, (int, float)) and not isinstance(raw_pop, bool) else None,
         "duration_ms": track.get("duration_ms", 0),
     }
+    if track.get("added_at"):
+        out["added_at"] = track["added_at"]
+    return out
 
 
 def _collect_track_artist_ids(track_list, seen_set):
@@ -180,6 +198,8 @@ def fetch_data(sp, user):
     for artist in data["artists"]["short_term"][:12]:
         if not isinstance(artist, dict) or not artist.get("name"):
             continue
+        target_aid = artist.get("id")
+        target_name_low = artist["name"].strip().lower()
         try:
             safe_art = artist["name"].replace('"', "").strip()
             if not safe_art:
@@ -187,7 +207,12 @@ def fetch_data(sp, user):
             s_res = sp.search(q=f'artist:"{safe_art}"', type="track", limit=6)
             items = (s_res or {}).get("tracks", {}).get("items", [])
             for item in items:
-                if isinstance(item, dict) and not item.get("is_local") and item.get("type") != "episode":
+                if not isinstance(item, dict) or item.get("is_local") or item.get("type") == "episode":
+                    continue
+                item_artists = [a for a in (item.get("artists") or []) if isinstance(a, dict)]
+                id_match = bool(target_aid) and any(a.get("id") == target_aid for a in item_artists)
+                name_match = any(str(a.get("name") or "").strip().lower() == target_name_low for a in item_artists)
+                if id_match or (not target_aid and name_match):
                     short_term_artist_tracks.append(item)
         except Exception as e:
             print(f"      ⚠️ Artist track search warning for '{artist.get('name')}': {e}")
@@ -204,6 +229,8 @@ def fetch_data(sp, user):
                     continue
                 t = item.get("track")
                 if isinstance(t, dict) and not t.get("is_local") and t.get("type") != "episode" and t.get("id"):
+                    if item.get("added_at") and "added_at" not in t:
+                        t = {**t, "added_at": item["added_at"]}
                     liked_songs.append(t)
                     if len(liked_songs) >= max_liked:
                         break
@@ -447,9 +474,9 @@ def synthesize_profile(user, raw_data):
             for genre in artist["genres"]:
                 genre_scores[genre] = genre_scores.get(genre, 0.0) + (1.0 * multiplier * (1.0 + rank_bonus))
 
-    tally_genres(profile["artists"]["short_term"], 1.5)
+    tally_genres(profile["artists"]["short_term"], 2.0)
     tally_genres(profile["artists"]["medium_term"], 1.0)
-    tally_genres(profile["artists"]["long_term"], 0.7)
+    tally_genres(profile["artists"]["long_term"], 0.6)
 
     sorted_genres = [
         {"genre": k, "score": round(v, 2)}
@@ -530,6 +557,14 @@ def collect_profile_track_ids(profile):
 
 def main():
     configure_utf8_stdio()
+    parser = argparse.ArgumentParser(description="Music Taste Analyzer - Stage 1 Spotify Extractor")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="Fail fast if cached OAuth token is missing/expired instead of opening a browser",
+    )
+    args, _ = parser.parse_known_args()
+
     print("========================================", flush=True)
     print(" Music Taste Analyzer - Stage 1 Spotify Extractor (v1.2)", flush=True)
     print("========================================", flush=True)
@@ -539,11 +574,17 @@ def main():
         sys.exit(1)
 
     try:
-        sp, user = authenticate_spotify()
+        sp, user = authenticate_spotify(non_interactive=args.non_interactive)
         raw_data = fetch_data(sp, user)
         profile = synthesize_profile(user, raw_data)
-        profile.setdefault("audio_features", {})
         output_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_music_profile.json")
+        prev_profile = load_json_safe(output_file, default={}) or {}
+        prev_af = {
+            k: v
+            for k, v in (prev_profile.get("audio_features") or {}).items()
+            if is_real_audio_features(v)
+        }
+        profile["audio_features"] = dict(prev_af)
         # Persist base Spotify profile immediately so tracks aren't lost if telemetry lookup is interrupted
         atomic_write_json(output_file, profile, indent=2)
 
@@ -554,7 +595,7 @@ def main():
             all_tids = collect_profile_track_ids(profile)
             af_map = fetch_audio_features_batch(all_tids)
             real_af_map = {tid: af for tid, af in af_map.items() if is_real_audio_features(af)}
-            profile["audio_features"] = real_af_map
+            profile["audio_features"] = {**prev_af, **real_af_map}
             print(
                 f"      ✅ Successfully attached real audio features (BPM, Energy, Valence) for "
                 f"{len(real_af_map)} / {len(all_tids)} tracks!",

@@ -602,10 +602,10 @@ class TestNewStudioUpgrades(unittest.TestCase):
                 self.assertEqual(res["track_count"], 1)
                 self.assertEqual(res["target_playlist_id"], "AUTOPL123456")
 
-                # Verify taste_clusterer received plural --avoid-artists / --avoid-genres
+                # Verify taste_clusterer received flag-injection-safe --avoid-artists=... / --avoid-genres=...
                 cluster_cmd = [c for c in recorded_cmds if any("taste_clusterer.py" in part for part in c)][0]
-                self.assertIn("--avoid-artists", cluster_cmd)
-                self.assertIn("Artist X", cluster_cmd)
+                self.assertIn("--avoid-artists=Artist X", cluster_cmd)
+                self.assertIn("--avoid-genres=country", cluster_cmd)
                 self.assertNotIn("--avoid-artist", cluster_cmd)
 
                 # Persisted target_playlist_id
@@ -1295,7 +1295,7 @@ class TestYouTubeMusicAndUnifiedStudio(unittest.TestCase):
                     "PL_YTM_123", [{"videoId": "orig1111111", "setVideoId": "sv1"}]
                 )
                 mock_ytm.add_playlist_items.assert_called_once_with(
-                    "PL_YTM_123", ["orig1111111", "newVid22222"], duplicates=False
+                    "PL_YTM_123", ["orig1111111", "newVid22222"], duplicates=True
                 )
 
                 rate_res = ytmusic_client.rate_ytm_song(mock_ytm, "orig1111111", "LIKE")
@@ -2115,26 +2115,22 @@ class TestPublicRepoHardeningAndSecurity(unittest.TestCase):
                 mock_ytm, name="Bad Mix", video_ids=["dQw4w9WgXcQ"]
             )
 
-        # Update failure after removing old items attempts rollback of removed videoIds
+        # Update failure adds new items FIRST, so failure leaves old items completely intact without deleting them
         mock_ytm_upd = MagicMock()
         mock_ytm_upd.get_playlist.return_value = {
             "tracks": [{"videoId": "oldVid11111", "setVideoId": "set_1"}]
         }
         mock_ytm_upd.remove_playlist_items.return_value = {"status": "STATUS_SUCCEEDED"}
-        mock_ytm_upd.add_playlist_items.side_effect = [
-            {"status": "STATUS_FAILED"},
-            {"status": "STATUS_SUCCEEDED"},
-        ]
+        mock_ytm_upd.add_playlist_items.return_value = {"status": "STATUS_FAILED"}
         with self.assertRaises(RuntimeError):
             ytmusic_client.create_or_update_ytm_playlist(
                 mock_ytm_upd,
-                name="Update Fail Rollback",
+                name="Update Fail Atomic",
                 video_ids=["newVid22222"],
                 target_playlist_id="PL_ROLLBACK",
             )
-        self.assertEqual(mock_ytm_upd.add_playlist_items.call_count, 2)
-        rollback_call = mock_ytm_upd.add_playlist_items.call_args_list[1]
-        self.assertEqual(rollback_call.args, ("PL_ROLLBACK", ["oldVid11111"]))
+        self.assertEqual(mock_ytm_upd.add_playlist_items.call_count, 1)
+        mock_ytm_upd.remove_playlist_items.assert_not_called()
 
     def test_freshness_detects_provider_mismatch(self):
         with tempfile.TemporaryDirectory() as tmpdir:

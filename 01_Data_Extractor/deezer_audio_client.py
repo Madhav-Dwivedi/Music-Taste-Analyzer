@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
 import numpy as np
@@ -15,7 +16,11 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from utils import atomic_write_json, get_track_fingerprint, load_json_safe
+from core.io_utils import atomic_write_json, get_file_lock, load_json_safe
+from core.playlist_utils import _extract_primary_artist, get_track_fingerprint, parse_spotify_timestamp
+
+_NEGATIVE_CACHE_TTL_DAYS = 7
+_MAX_PREVIEW_DOWNLOAD_BYTES = 15 * 1024 * 1024
 
 DEEZER_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "deezer_cache.json")
 DEEZER_ALBUM_GENRES_CACHE_PATH = os.path.join(
@@ -64,7 +69,7 @@ def _clean_title_text(title):
 
 def _clean_artist_text(artist):
     raw = _VIEW_COUNT_RE.sub("", str(artist or ""))
-    primary_artist = raw.split(",")[0].strip()
+    primary_artist = _extract_primary_artist(raw)
     primary_artist = _TOPIC_SUFFIX_RE.sub("", primary_artist).strip()
     if primary_artist.lower() in ("unknown", "various artists"):
         primary_artist = ""
@@ -154,7 +159,7 @@ def _similarity(a, b):
     return SequenceMatcher(None, str(a or "").lower().strip(), str(b or "").lower().strip()).ratio()
 
 
-def _polite_deezer_get(url, params=None, session=None, timeout=10):
+def _polite_deezer_get(url, params=None, session=None, timeout=10, return_status=False):
     global _LAST_DEEZER_CALL
     client = session or requests
     for attempt in range(3):
@@ -174,11 +179,25 @@ def _polite_deezer_get(url, params=None, session=None, timeout=10):
                     # Deezer Quota limit exceeded
                     time.sleep(1.0 * (attempt + 1))
                     continue
-                return data
-            return None
+                return (data, True) if return_status else data
+            return (None, False) if return_status else None
         except Exception:
             time.sleep(0.4 * (attempt + 1))
-    return None
+    return (None, False) if return_status else None
+
+
+def _is_fresh_negative_cache(entry):
+    if not isinstance(entry, dict) or entry.get("found") or entry.get("v") != 2:
+        return False
+    fetched_at = entry.get("fetched_at")
+    if not fetched_at:
+        # Legacy negative entries without TTL stay valid until refreshed unless explicitly expired
+        return True
+    dt = parse_spotify_timestamp(fetched_at)
+    if dt is None:
+        return False
+    age_days = (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
+    return age_days < _NEGATIVE_CACHE_TTL_DAYS
 
 
 def _pick_best_deezer_match(items, clean_title, primary_artist):
@@ -211,28 +230,42 @@ def search_deezer_track(title, artist, session=None, cache=None):
     fp = get_track_fingerprint(title, artist)
     if cache is not None and fp in cache:
         cached = cache[fp]
-        if isinstance(cached, dict) and (cached.get("found") or cached.get("v") == 2):
+        if isinstance(cached, dict) and (cached.get("found") or _is_fresh_negative_cache(cached)):
             return cached
 
     candidates = _build_search_candidates(title, artist)
     if not candidates:
-        res = {"found": False, "v": 2}
+        res = {
+            "found": False,
+            "v": 2,
+            "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
         if cache is not None:
             cache[fp] = res
         return res
 
     matched = None
     matched_title, matched_artist = candidates[0]
+    any_api_ok = False
     for cand_title, cand_artist in candidates:
+        safe_title = cand_title.replace('"', " ").strip()
+        safe_artist = cand_artist.replace('"', " ").strip()
         queries = []
-        if cand_artist:
-            queries.append(f'artist:"{cand_artist}" track:"{cand_title}"')
-            queries.append(f"{cand_title} {cand_artist}")
+        if safe_artist:
+            queries.append(f'artist:"{safe_artist}" track:"{safe_title}"')
+            queries.append(f"{safe_title} {safe_artist}")
         else:
-            queries.append(cand_title)
+            queries.append(safe_title)
 
         for q in queries:
-            data = _polite_deezer_get("https://api.deezer.com/search", params={"q": q, "limit": 5}, session=session)
+            data, ok = _polite_deezer_get(
+                "https://api.deezer.com/search",
+                params={"q": q, "limit": 5},
+                session=session,
+                return_status=True,
+            )
+            if ok:
+                any_api_ok = True
             items = (data or {}).get("data") or []
             matched = _pick_best_deezer_match(items, cand_title, cand_artist)
             if matched is not None:
@@ -242,7 +275,14 @@ def search_deezer_track(title, artist, session=None, cache=None):
             break
 
     if matched is None:
-        res = {"found": False, "v": 2}
+        if not any_api_ok:
+            # Never permanently negative-cache transient network/quota errors
+            return {"found": False, "v": 2, "_transient_error": True}
+        res = {
+            "found": False,
+            "v": 2,
+            "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
     else:
         album = matched.get("album") or {}
         artist_obj = matched.get("artist") or {}
@@ -291,7 +331,9 @@ def fetch_deezer_album_genres(album_id, session=None, cache=None):
         cached = cache[key]
         return list(cached) if isinstance(cached, list) else []
 
-    data = _polite_deezer_get(f"https://api.deezer.com/album/{key}", session=session)
+    data, ok = _polite_deezer_get(f"https://api.deezer.com/album/{key}", session=session, return_status=True)
+    if not ok:
+        return []
     genres = []
     if isinstance(data, dict):
         raw_list = ((data.get("genres") or {}).get("data")) or []
@@ -314,25 +356,23 @@ def decode_mp3_bytes(mp3_bytes, target_sr=48000):
     try:
         import av
 
-        container = av.open(io.BytesIO(mp3_bytes))
-        resampler = av.AudioResampler(format="fltp", layout="mono", rate=int(target_sr))
         chunks = []
-        for frame in container.decode(audio=0):
-            resampled = resampler.resample(frame)
-            if not isinstance(resampled, list):
-                resampled = [resampled]
-            for rf in resampled:
+        with av.open(io.BytesIO(mp3_bytes)) as container:
+            resampler = av.AudioResampler(format="fltp", layout="mono", rate=int(target_sr))
+            for frame in container.decode(audio=0):
+                resampled = resampler.resample(frame)
+                if not isinstance(resampled, list):
+                    resampled = [resampled]
+                for rf in resampled:
+                    arr = rf.to_ndarray()
+                    if arr.ndim == 2:
+                        arr = arr[0]
+                    chunks.append(arr.astype(np.float32, copy=False))
+            for rf in resampler.resample(None) or []:
                 arr = rf.to_ndarray()
                 if arr.ndim == 2:
                     arr = arr[0]
                 chunks.append(arr.astype(np.float32, copy=False))
-        # Flush resampler
-        for rf in resampler.resample(None) or []:
-            arr = rf.to_ndarray()
-            if arr.ndim == 2:
-                arr = arr[0]
-            chunks.append(arr.astype(np.float32, copy=False))
-        container.close()
         if not chunks:
             raise ValueError("Decoded 0 audio frames.")
         return np.concatenate(chunks)
@@ -349,24 +389,41 @@ def decode_mp3_bytes(mp3_bytes, target_sr=48000):
 
 
 def download_preview_waveform(preview_url, deezer_id=None, target_sr=48000, session=None, timeout=15):
-    """Download a 30s preview MP3 (refreshing signed URL once on 403) and decode in memory."""
+    """Download a 30s preview MP3 (refreshing signed URL once on 403, retrying 429/5xx) and decode in memory."""
     client = session or requests
     url = preview_url
-    for attempt in range(2):
+    for attempt in range(3):
         if not url:
             if attempt == 0 and deezer_id:
                 url = refresh_deezer_preview_url(deezer_id, session=session)
             if not url:
                 return None, ""
         try:
-            resp = client.get(url, timeout=timeout)
-            if resp.status_code in (403, 410) and attempt == 0 and deezer_id:
-                url = refresh_deezer_preview_url(deezer_id, session=session)
-                continue
-            if resp.status_code == 200 and resp.content:
-                wav = decode_mp3_bytes(resp.content, target_sr=target_sr)
-                return wav, url
-            return None, url
+            resp = client.get(url, timeout=timeout, stream=True)
+            try:
+                if resp.status_code in (403, 410) and attempt == 0 and deezer_id:
+                    url = refresh_deezer_preview_url(deezer_id, session=session)
+                    continue
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                if resp.status_code == 200:
+                    buf = bytearray()
+                    if hasattr(resp, "iter_content"):
+                        for chunk in resp.iter_content(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            buf.extend(chunk)
+                            if len(buf) > _MAX_PREVIEW_DOWNLOAD_BYTES:
+                                return None, url
+                    raw_bytes = bytes(buf) if buf else (resp.content or b"")
+                    if raw_bytes and len(raw_bytes) <= _MAX_PREVIEW_DOWNLOAD_BYTES:
+                        wav = decode_mp3_bytes(raw_bytes, target_sr=target_sr)
+                        return wav, url
+                return None, url
+            finally:
+                if hasattr(resp, "close"):
+                    resp.close()
         except Exception:
             if attempt == 0 and deezer_id:
                 url = refresh_deezer_preview_url(deezer_id, session=session)
@@ -398,7 +455,7 @@ def extract_dsp_audio_features(waveform, sr=48000, deezer_bpm=None):
     """Compute BPM, energy, danceability, acousticness, key, mode, and valence from audio."""
     import librosa
 
-    y = np.asarray(waveform, dtype=np.float32)
+    y = np.nan_to_num(np.asarray(waveform, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if y.ndim > 1:
         y = np.mean(y, axis=0)
     if len(y) < max(2048, int(sr * 0.5)):
@@ -461,14 +518,21 @@ def extract_dsp_audio_features(waveform, sr=48000, deezer_bpm=None):
     mode_boost = 0.20 if mode == 1 else -0.15
     valence = float(np.clip(0.42 + mode_boost + 0.22 * (brightness - 0.45) + 0.18 * (energy - 0.5), 0.10, 0.95))
 
+    def _safe_round(val, digits, default):
+        try:
+            fv = float(val)
+            return round(fv, digits) if np.isfinite(fv) else default
+        except (TypeError, ValueError):
+            return default
+
     return {
-        "bpm": round(bpm, 1),
-        "energy": round(energy, 3),
-        "danceability": round(danceability, 3),
-        "valence": round(valence, 3),
-        "acousticness": round(acousticness, 3),
-        "key": key,
-        "mode": mode,
+        "bpm": _safe_round(bpm, 1, 120.0),
+        "energy": _safe_round(energy, 3, 0.5),
+        "danceability": _safe_round(danceability, 3, 0.5),
+        "valence": _safe_round(valence, 3, 0.5),
+        "acousticness": _safe_round(acousticness, 3, 0.5),
+        "key": int(key),
+        "mode": int(mode),
         "source": "dsp",
     }
 
@@ -479,7 +543,10 @@ def load_deezer_cache():
 
 
 def save_deezer_cache(cache):
-    atomic_write_json(DEEZER_CACHE_PATH, cache, indent=2)
+    with get_file_lock(DEEZER_CACHE_PATH):
+        existing = load_deezer_cache()
+        merged = {**existing, **(cache or {})}
+        atomic_write_json(DEEZER_CACHE_PATH, merged, indent=2)
 
 
 def load_deezer_album_genres_cache():
@@ -488,7 +555,10 @@ def load_deezer_album_genres_cache():
 
 
 def save_deezer_album_genres_cache(cache):
-    atomic_write_json(DEEZER_ALBUM_GENRES_CACHE_PATH, cache, indent=2)
+    with get_file_lock(DEEZER_ALBUM_GENRES_CACHE_PATH):
+        existing = load_deezer_album_genres_cache()
+        merged = {**existing, **(cache or {})}
+        atomic_write_json(DEEZER_ALBUM_GENRES_CACHE_PATH, merged, indent=2)
 
 
 def load_dsp_cache():
@@ -497,4 +567,7 @@ def load_dsp_cache():
 
 
 def save_dsp_cache(cache):
-    atomic_write_json(DSP_CACHE_PATH, cache, indent=2)
+    with get_file_lock(DSP_CACHE_PATH):
+        existing = load_dsp_cache()
+        merged = {**existing, **(cache or {})}
+        atomic_write_json(DSP_CACHE_PATH, merged, indent=2)

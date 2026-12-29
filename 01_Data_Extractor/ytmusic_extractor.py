@@ -231,8 +231,8 @@ def synthesize_ytm_profile(raw_data):
             "long_term": [],
         },
         "tracks": {
-            "short_term": hist_norm[:50],
-            "medium_term": liked_norm[:50],
+            "short_term": liked_norm[:50],
+            "medium_term": lib_norm[:50],
             "long_term": [],
         },
         "recently_played": recent_wrapped,
@@ -378,6 +378,13 @@ def main():
             "YTMUSIC_PROFILE_FILE",
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytmusic_profile.json"),
         )
+        prev_prof = load_json_safe(out_path, default={}) or {}
+        prev_af = {
+            k: v
+            for k, v in (prev_prof.get("audio_features") or {}).items()
+            if is_real_audio_features(v)
+        }
+        profile["audio_features"] = dict(prev_af)
         # Persist base library profile immediately so tracks aren't lost if telemetry lookup is interrupted
         atomic_write_json(out_path, profile, indent=2)
 
@@ -394,7 +401,7 @@ def main():
                 searched_af = (
                     fetch_audio_features_by_search(remaining_cands, max_lookups=150) if remaining_cands else {}
                 )
-                merged_af = {**reused_af, **searched_af}
+                merged_af = {**prev_af, **reused_af, **searched_af}
                 profile["audio_features"] = {
                     k: v for k, v in merged_af.items() if is_real_audio_features(v)
                 }

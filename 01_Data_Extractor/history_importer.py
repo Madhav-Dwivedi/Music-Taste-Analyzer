@@ -94,16 +94,22 @@ def import_history_with_stats(folder_path="extended_history"):
         return aggregated_data, summary
 
     skip_counts_by_key = {}
+    skip_meta_by_key = {}
+    seen_stream_events = set()
 
-    for filename in sorted(os.listdir(folder_path)):
-        lower_name = filename.lower()
-        if not lower_name.endswith(".json"):
-            continue
-        if lower_name.startswith("streaming_history_video"):
-            summary["video_files_skipped"] += 1
-            continue
+    json_paths = []
+    for root_dir, dirs, files in os.walk(folder_path):
+        dirs.sort()
+        for filename in sorted(files):
+            lower_name = filename.lower()
+            if not lower_name.endswith(".json") or filename.startswith("."):
+                continue
+            if lower_name.startswith("streaming_history_video"):
+                summary["video_files_skipped"] += 1
+                continue
+            json_paths.append((filename, os.path.join(root_dir, filename)))
 
-        file_path = os.path.join(folder_path, filename)
+    for filename, file_path in json_paths:
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -158,17 +164,35 @@ def import_history_with_stats(folder_path="extended_history"):
                 else:
                     key = f"{track_name}:::{artist_name}"
 
-                if ms_played < 30000:
-                    summary["skips_filtered"] += 1
-                    skip_counts_by_key[key] = skip_counts_by_key.get(key, 0) + 1
-                    continue
-
                 ts_raw = item.get("ts") or item.get("endTime")
                 parsed_dt = parse_spotify_timestamp(ts_raw)
-                if parsed_dt is None:
-                    continue
-                norm_ts = parsed_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                norm_ts = parsed_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if parsed_dt is not None else None
                 provider = "spotify"
+
+                explicitly_skipped = item.get("skipped") is True and ms_played < 60000
+                if ms_played < 30000 or explicitly_skipped:
+                    summary["skips_filtered"] += 1
+                    skip_counts_by_key[key] = skip_counts_by_key.get(key, 0) + 1
+                    meta_s = skip_meta_by_key.setdefault(
+                        key,
+                        {
+                            "track_name": track_name,
+                            "artist_name": artist_name,
+                            "provider": provider,
+                            "skip_timestamps": [],
+                        },
+                    )
+                    if norm_ts:
+                        meta_s["skip_timestamps"].append(norm_ts)
+                    continue
+
+                if norm_ts is None:
+                    continue
+
+            event_sig = (key, norm_ts)
+            if event_sig in seen_stream_events:
+                continue
+            seen_stream_events.add(event_sig)
 
             if key not in aggregated_data:
                 aggregated_data[key] = {
@@ -188,6 +212,25 @@ def import_history_with_stats(folder_path="extended_history"):
             aggregated_data[key]["total_ms_listened"] += ms_played
             aggregated_data[key]["stream_timestamps"].append(norm_ts)
             summary["valid_streams"] += 1
+
+    # Retain tracks with chronic skips (play_count == 0, skip_count > 0) so skip penalties & hygiene see them
+    for key, sk_cnt in skip_counts_by_key.items():
+        if key not in aggregated_data and sk_cnt > 0:
+            sm = skip_meta_by_key.get(key) or {}
+            t_name = sm.get("track_name") or "Unknown"
+            a_name = sm.get("artist_name") or "Unknown"
+            aggregated_data[key] = {
+                "track_name": t_name,
+                "artist_name": a_name,
+                "fingerprint": get_track_fingerprint(t_name, a_name),
+                "provider": sm.get("provider", "spotify"),
+                "play_count": 0,
+                "skip_count": sk_cnt,
+                "total_ms_listened": 0,
+                "stream_timestamps": [],
+            }
+        if key in aggregated_data and key in skip_meta_by_key and skip_meta_by_key[key].get("skip_timestamps"):
+            aggregated_data[key]["skip_timestamps"] = sorted(set(skip_meta_by_key[key]["skip_timestamps"]))
 
     earliest = None
     latest = None

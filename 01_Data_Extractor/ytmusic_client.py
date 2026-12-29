@@ -20,14 +20,14 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import config
-from utils import (
-    atomic_write_json,
+from core.io_utils import atomic_write_json, load_json_safe
+from core.playlist_utils import (
+    _extract_primary_artist,
     extract_ytm_video_id,
     get_track_fingerprint,
     is_valid_ytm_video_id,
-    load_json_safe,
-    sanitize_playlist_meta,
 )
+from core.spotify_helpers import sanitize_playlist_meta
 
 _GOOGLE_DEVICE_CODE_URL = "https://oauth2.googleapis.com/device/code"
 _GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -69,10 +69,11 @@ def get_ytm_auth_status():
 
 
 def _extract_headers_from_curl(text):
-    """Parse pasted 'Copy as cURL' command text into an HTTP headers dictionary."""
+    """Parse pasted 'Copy as cURL' (bash or Windows cmd) text into an HTTP headers dictionary."""
     flat = re.sub(r"[\\^]\s*\r?\n\s*", " ", text)
-    if '^"' in flat:
-        flat = flat.replace('^"', '"')
+    if '^"' in flat or "^&" in flat or "^%" in flat:
+        flat = re.sub(r"\^([\"&%|<>^])", r"\1", flat)
+        flat = flat.replace("%%", "%")
     headers = {}
     try:
         import shlex
@@ -189,9 +190,9 @@ def check_browser_headers_warning(normalized):
 
 
 def save_ytm_browser_headers(headers_raw):
-    """Validate pasted YouTube Music browser headers and atomically write ytm_browser.json."""
+    """Validate pasted YouTube Music browser headers and atomically write ytm_browser.json (0o600)."""
     normalized = _parse_browser_headers_text(headers_raw)
-    atomic_write_json(_browser_auth_path(), normalized, indent=2)
+    atomic_write_json(_browser_auth_path(), normalized, indent=2, mode=0o600)
     status = get_ytm_auth_status()
     warn = check_browser_headers_warning(normalized)
     if warn:
@@ -200,12 +201,12 @@ def save_ytm_browser_headers(headers_raw):
 
 
 def save_ytm_oauth_client(client_id, client_secret):
-    """Persist Google Cloud OAuth TV/Limited-Input client credentials locally."""
+    """Persist Google Cloud OAuth TV/Limited-Input client credentials locally (0o600)."""
     cid = str(client_id or "").strip()
     csec = str(client_secret or "").strip()
     if not cid or not csec:
         raise ValueError("Both Google OAuth client_id and client_secret are required.")
-    atomic_write_json(_oauth_client_path(), {"client_id": cid, "client_secret": csec}, indent=2)
+    atomic_write_json(_oauth_client_path(), {"client_id": cid, "client_secret": csec}, indent=2, mode=0o600)
     return {"client_id": cid}
 
 
@@ -226,7 +227,10 @@ def start_ytm_oauth_device_flow(client_id=None, client_secret=None, http_session
             data={"client_id": cid, "scope": _YTM_OAUTH_SCOPE},
             timeout=15,
         )
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ValueError(f"Non-JSON response from Google device OAuth (HTTP {resp.status_code}).") from exc
         if resp.status_code != 200 or not data.get("device_code") or not data.get("user_code"):
             err = data.get("error_description") or data.get("error") or f"HTTP {resp.status_code}"
             raise ValueError(f"Failed to start Google device OAuth: {err}")
@@ -266,7 +270,10 @@ def complete_ytm_oauth_device_flow(device_code, client_id=None, client_secret=No
             },
             timeout=15,
         )
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ValueError(f"Non-JSON response from Google OAuth token endpoint (HTTP {resp.status_code}).") from exc
         if resp.status_code != 200 or data.get("error"):
             err = data.get("error_description") or data.get("error") or f"HTTP {resp.status_code}"
             raise ValueError(f"Google OAuth authorization not complete: {err}")
@@ -280,7 +287,7 @@ def complete_ytm_oauth_device_flow(device_code, client_id=None, client_secret=No
             "expires_in": expires_in,
             "expires_at": int(time.time()) + expires_in,
         }
-        atomic_write_json(_oauth_token_path(), token_payload, indent=2)
+        atomic_write_json(_oauth_token_path(), token_payload, indent=2, mode=0o600)
         return {"ok": True, **get_ytm_auth_status()}
     finally:
         if own_sess:
@@ -424,7 +431,7 @@ def list_ytm_playlists(ytm, limit=50):
             continue
         cnt = pl.get("count")
         try:
-            total = int(str(cnt).split()[0]) if cnt is not None else 0
+            total = int(str(cnt).split()[0].replace(",", "")) if cnt is not None else 0
         except (ValueError, IndexError):
             total = 0
         out.append(
@@ -482,23 +489,15 @@ def create_or_update_ytm_playlist(
             for tr in (existing.get("tracks") or [])
             if isinstance(tr, dict) and tr.get("videoId") and tr.get("setVideoId")
         ]
+        # Add new items first (duplicates=True so overlapping tracks get fresh setVideoIds),
+        # then remove old setVideoIds only after all adds succeed (atomic replacement).
+        for i in range(0, len(vids), 100):
+            add_res = ytm.add_playlist_items(pid, vids[i : i + 100], duplicates=True)
+            _check_ytm_write_ok(add_res, "add_playlist_items")
         if existing_items:
             for i in range(0, len(existing_items), 100):
                 rem_res = ytm.remove_playlist_items(pid, existing_items[i : i + 100])
                 _check_ytm_write_ok(rem_res, "remove_playlist_items")
-        try:
-            for i in range(0, len(vids), 100):
-                add_res = ytm.add_playlist_items(pid, vids[i : i + 100], duplicates=False)
-                _check_ytm_write_ok(add_res, "add_playlist_items")
-        except Exception:
-            if existing_items:
-                restore_vids = [it["videoId"] for it in existing_items if it.get("videoId")]
-                for i in range(0, len(restore_vids), 100):
-                    try:
-                        ytm.add_playlist_items(pid, restore_vids[i : i + 100], duplicates=False)
-                    except Exception:
-                        pass
-            raise
     else:
         first_batch = vids[:100]
         rest = vids[100:]
@@ -540,7 +539,9 @@ def search_ytm_track(ytm, name, artist):
     t_art = str(artist or "").strip()
     if not t_name:
         return None
-    primary_art = t_art.split(",")[0].strip() if t_art and t_art.lower() != "unknown" else ""
+    primary_art = _extract_primary_artist(t_art) if t_art and t_art.lower() != "unknown" else ""
+    if primary_art.lower() == "unknown":
+        primary_art = ""
     query = f"{t_name} {primary_art}".strip()
 
     try:

@@ -656,6 +656,7 @@ def fetch_audio_features_by_search(tracks, cache_path=None, session=None, max_lo
                 )
             if completed % 30 == 0 and dirty:
                 save_reccobeats_cache(cache, cache_path=target_cache)
+                dirty = False
 
         batch_session = session if session is not None else requests.Session()
         created_sessions = []
