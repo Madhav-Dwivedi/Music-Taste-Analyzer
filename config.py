@@ -230,8 +230,22 @@ DEFAULT_AVOID_GENRES = []
 # =======================================================
 # WEB STUDIO & STORAGE CONFIGURATION
 # =======================================================
+def _parse_port_env(default=8765):
+    raw = os.environ.get("MUSIC_ANALYZER_PORT") or os.environ.get("SPOTMUS_PORT") or ""
+    raw = str(raw).strip()
+    if not raw:
+        return default
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
 WEB_HOST = "127.0.0.1"
-WEB_PORT = int(os.environ.get("MUSIC_ANALYZER_PORT") or os.environ.get("SPOTMUS_PORT") or "8765")
+WEB_PORT = _parse_port_env(8765)
 PLAYLIST_HISTORY_DIR = os.path.join(BASE_DIR, "03_Agentic_Engine", "playlist_history")
 LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
