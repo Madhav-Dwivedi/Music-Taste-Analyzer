@@ -171,6 +171,11 @@ def import_history_with_stats(folder_path="extended_history"):
 
                 explicitly_skipped = item.get("skipped") is True and ms_played < 60000
                 if ms_played < 30000 or explicitly_skipped:
+                    if norm_ts is not None:
+                        skip_sig = ("skip", key, norm_ts)
+                        if skip_sig in seen_stream_events:
+                            continue
+                        seen_stream_events.add(skip_sig)
                     summary["skips_filtered"] += 1
                     skip_counts_by_key[key] = skip_counts_by_key.get(key, 0) + 1
                     meta_s = skip_meta_by_key.setdefault(

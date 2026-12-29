@@ -321,6 +321,11 @@ def _is_eligible_history_filename(member_name, is_zip=True):
     return True, base
 
 
+MAX_HISTORY_MEMBER_BYTES = 150 * 1024 * 1024
+MAX_HISTORY_TOTAL_BYTES = 500 * 1024 * 1024
+MAX_HISTORY_MEMBERS = 200
+
+
 def extract_uploaded_history_bytes(filename, raw_bytes, dest_dir=None):
     """
     Safely extract Spotify Extended Streaming History / Google Takeout .zip or .json uploads into dest_dir.
@@ -335,9 +340,9 @@ def extract_uploaded_history_bytes(filename, raw_bytes, dest_dir=None):
     skipped_files = []
     used_safe_names = set()
 
-    MAX_MEMBER_BYTES = 150 * 1024 * 1024
-    MAX_TOTAL_BYTES = 500 * 1024 * 1024
-    MAX_MEMBERS = 200
+    MAX_MEMBER_BYTES = MAX_HISTORY_MEMBER_BYTES
+    MAX_TOTAL_BYTES = MAX_HISTORY_TOTAL_BYTES
+    MAX_MEMBERS = MAX_HISTORY_MEMBERS
     STREAM_CHUNK_BYTES = 1024 * 1024
 
     def _safe_save_json_member(member_name, data_bytes):

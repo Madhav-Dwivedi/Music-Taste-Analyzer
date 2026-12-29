@@ -258,12 +258,16 @@ def search_deezer_track(title, artist, session=None, cache=None):
             queries.append(safe_title)
 
         for q in queries:
-            data, ok = _polite_deezer_get(
+            raw_res = _polite_deezer_get(
                 "https://api.deezer.com/search",
                 params={"q": q, "limit": 5},
                 session=session,
                 return_status=True,
             )
+            if isinstance(raw_res, tuple) and len(raw_res) == 2:
+                data, ok = raw_res
+            else:
+                data, ok = raw_res, (raw_res is not None)
             if ok:
                 any_api_ok = True
             items = (data or {}).get("data") or []
@@ -331,7 +335,11 @@ def fetch_deezer_album_genres(album_id, session=None, cache=None):
         cached = cache[key]
         return list(cached) if isinstance(cached, list) else []
 
-    data, ok = _polite_deezer_get(f"https://api.deezer.com/album/{key}", session=session, return_status=True)
+    raw_res = _polite_deezer_get(f"https://api.deezer.com/album/{key}", session=session, return_status=True)
+    if isinstance(raw_res, tuple) and len(raw_res) == 2:
+        data, ok = raw_res
+    else:
+        data, ok = raw_res, (raw_res is not None)
     if not ok:
         return []
     genres = []

@@ -1028,6 +1028,13 @@ def make_handler(app_ctx):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             if close_connection:
                 self.close_connection = True
+                # Drain small unread request bodies before closing so Winsock sends FIN instead of TCP RST.
+                try:
+                    req_len = int(self.headers.get("Content-Length", "0") or 0)
+                    if 0 < req_len <= 65536:
+                        self.rfile.read(req_len)
+                except Exception:
+                    pass
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -1037,6 +1044,11 @@ def make_handler(app_ctx):
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
+            if close_connection:
+                try:
+                    self.wfile.flush()
+                except Exception:
+                    pass
 
         def _send_text(self, status_code, text, content_type, filename=None):
             body = text.encode("utf-8")
@@ -1375,7 +1387,11 @@ def make_handler(app_ctx):
                     dirty_entry = None
                     if not isinstance(entry, dict) or (not entry.get("found") and entry.get("v") != 2):
                         entry = dz.search_deezer_track(title, artist, cache=None)
-                        if isinstance(entry, dict) and not entry.get("transient_error"):
+                        if (
+                            isinstance(entry, dict)
+                            and not entry.get("_transient_error")
+                            and not entry.get("transient_error")
+                        ):
                             dirty_entry = entry
 
                     if not isinstance(entry, dict) or not entry.get("found"):

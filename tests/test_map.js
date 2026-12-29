@@ -189,3 +189,89 @@ test("drill-in and back-out reuses cached view traces via Plotly.react", () => {
     assert.equal(app.plot.data, overviewTraces);
     assert.equal(app.state.mapViewCache.size, 2);
 });
+
+test("dual-stage drill swap resizes plot on fast-path and escapes centroid/legend HTML", async () => {
+    const elements = new Map();
+    const resized = [];
+    const purged = [];
+    const makeClassList = () => {
+        const set = new Set();
+        return {
+            toggle(cls, force) {
+                if (force === undefined) set.has(cls) ? set.delete(cls) : set.add(cls);
+                else if (force) set.add(cls);
+                else set.delete(cls);
+            },
+            contains(cls) { return set.has(cls); },
+        };
+    };
+    const makeEl = (id) => ({
+        id,
+        value: "",
+        checked: true,
+        style: {},
+        dataset: id === "tasteMapDrillPlot" ? { role: "drill" } : {},
+        classList: makeClassList(),
+        on() {},
+        setAttribute(name, value) { this[name] = value; },
+    });
+    const document = {
+        getElementById(id) {
+            if (!elements.has(id)) elements.set(id, makeEl(id));
+            return elements.get(id);
+        },
+    };
+    const Plotly = {
+        newPlot(plot, data, layout) { plot.data = data; plot.layout = layout; },
+        react(plot, data, layout) { plot.data = data; plot.layout = layout; },
+        restyle() {},
+        purge(plot) { purged.push(plot.id); plot.data = null; },
+        Plots: { resize(plot) { resized.push(plot.id); } },
+    };
+    const context = vm.createContext({ document, Plotly, window: { addEventListener() {} } });
+    const source = fs.readFileSync(path.join(__dirname, "../web_ui/app.js"), "utf8");
+    const boot = source.indexOf("    // Boot");
+    vm.runInContext(
+        source.slice(0, boot) + "globalThis.app = { state, renderTasteMapPlot };})();",
+        context
+    );
+    const app = context.app;
+    app.state.mapData = {
+        clusters: [
+            {
+                cluster_id: 0,
+                vibe_label: "<img src=x> Rock & Roll",
+                weighted_share_pct: 100,
+                subclusters: [{ sub_cluster_id: 0, vibe_label: "<b>Sub</b>", raw_percentage: 100 }],
+            },
+        ],
+        tracks: [
+            { id: "1", name: "A", artist: "B", genres: "rock", cluster_id: 0, sub_cluster_id: 0, recency_weight: 1, x: 0, y: 0, x3: 0, y3: 0, z: 0 },
+        ],
+        era_trajectory: [],
+    };
+
+    await app.renderTasteMapPlot();
+    const overviewEl = document.getElementById("tasteMapPlot");
+    const drillEl = document.getElementById("tasteMapDrillPlot");
+    assert.ok(overviewEl.data.some((t) => String(t.name || "").includes("&lt;img src=x&gt;")));
+    const centroidTrace = overviewEl.data.find((t) => t.name === "Cluster Centers");
+    assert.ok(centroidTrace.text[0].includes("&lt;img src=x&gt;"));
+
+    // Drill into cluster 0 -> renders on separate drillEl
+    app.state.drillClusterId = 0;
+    await app.renderTasteMapPlot();
+    assert.ok(drillEl.data && drillEl.classList.contains("plot-active"));
+    assert.ok(overviewEl.classList.contains("plot-hidden"));
+
+    // Return to overview -> hits fast-path swap and triggers Plotly.Plots.resize
+    app.state.drillClusterId = null;
+    await app.renderTasteMapPlot();
+    assert.ok(resized.includes("tasteMapPlot"));
+    assert.ok(!overviewEl.classList.contains("plot-hidden"));
+
+    // Reloading new mapData purges stale drillEl
+    app.state.mapData = { ...app.state.mapData, clusters: [...app.state.mapData.clusters] };
+    await app.renderTasteMapPlot();
+    assert.ok(purged.includes("tasteMapDrillPlot"));
+});
