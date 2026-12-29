@@ -18,7 +18,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import config
-from utils import get_llm_api_key
+from utils import _sanitize_llm_url, get_llm_api_key
 
 ALL_LLM_BACKENDS = ("openvino", "ollama", "openai_local", "gemini", "openai", "anthropic", "openrouter")
 CLOUD_LLM_BACKENDS = ("gemini", "openai", "anthropic", "openrouter")
@@ -66,10 +66,10 @@ def infer_capability_tier(backend, model_id_or_key=""):
                 tier = str(item.get("tier") or "standard").strip().lower()
                 if tier in ("compact", "standard", "frontier"):
                     return tier
-        if any(tok in m for tok in ("sonnet", "opus", "pro", "gpt-4.1", "gpt-5", "o3", "o4", "70b", "72b", "405b")):
-            if "mini" not in m and "lite" not in m:
+        if re.search(r"(?<![a-z0-9])(?:sonnet|opus|pro|gpt-4\.1|gpt-4o|gpt-5|o3|o4|70b|72b|405b)(?![a-z0-9])", m):
+            if not re.search(r"(?<![a-z0-9])(?:mini|lite)(?![a-z0-9])", m):
                 return "frontier"
-        if any(tok in m for tok in ("flash-lite", "nano")):
+        if re.search(r"(?<![a-z0-9])(?:flash-lite|nano)(?![a-z0-9])", m):
             return "compact"
         return "standard"
 
@@ -128,7 +128,13 @@ def _to_gemini_schema(schema):
     }
     out = {}
     raw_type = schema.get("type")
-    if isinstance(raw_type, str) and raw_type.lower() in type_map:
+    if isinstance(raw_type, list):
+        non_null = [t for t in raw_type if isinstance(t, str) and t.lower() != "null"]
+        if any(isinstance(t, str) and t.lower() == "null" for t in raw_type):
+            out["nullable"] = True
+        if non_null and non_null[0].lower() in type_map:
+            out["type"] = type_map[non_null[0].lower()]
+    elif isinstance(raw_type, str) and raw_type.lower() in type_map:
         out["type"] = type_map[raw_type.lower()]
     if isinstance(schema.get("description"), str):
         out["description"] = schema["description"]
@@ -148,6 +154,52 @@ def _to_gemini_schema(schema):
     if isinstance(schema.get("required"), list):
         out["required"] = [str(r) for r in schema["required"]]
     return out
+
+
+def _format_compact_schema_hint(json_schema):
+    if not isinstance(json_schema, dict) or not isinstance(json_schema.get("properties"), dict):
+        return ""
+    parts = []
+    for k, spec in json_schema["properties"].items():
+        if not isinstance(spec, dict):
+            continue
+        t = spec.get("type", "any")
+        if isinstance(t, list):
+            t = "|".join(str(x) for x in t)
+        parts.append(f'"{k}": {t}')
+    if not parts:
+        return ""
+    return "\nRequired JSON keys: {" + ", ".join(parts) + "}."
+
+
+def _is_thinking_model(model_id):
+    m = str(model_id or "").strip().lower()
+    return any(tok in m for tok in ("2.5-pro", "qwen3", "thinking", "deepseek-r1")) or bool(
+        re.search(r"(?<![a-z0-9])(?:o3|o4)(?![a-z0-9])", m)
+    )
+
+
+def _post_with_retry(endpoint, json_payload, headers=None, timeout=90, retries=2):
+    import requests
+
+    kw = {"json": json_payload, "timeout": timeout, "allow_redirects": False}
+    if headers is not None:
+        kw["headers"] = headers
+    resp = None
+    for attempt in range(retries + 1):
+        resp = requests.post(endpoint, **kw)
+        if resp.status_code not in (429, 500, 502, 503, 504) or attempt >= retries:
+            return resp
+        retry_after = 0.0
+        try:
+            ra_hdr = getattr(resp, "headers", None) or {}
+            ra_val = ra_hdr.get("Retry-After") or ra_hdr.get("retry-after")
+            if ra_val is not None:
+                retry_after = max(0.0, min(5.0, float(ra_val)))
+        except (TypeError, ValueError):
+            retry_after = 0.0
+        time.sleep(retry_after if retry_after > 0 else (0.6 * (attempt + 1)))
+    return resp
 
 
 class UnifiedLLMClient:
@@ -172,7 +224,11 @@ class UnifiedLLMClient:
         self.label = label
         self.device = device
         self.pipe = pipe
-        self.base_url = str(base_url or getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434")).rstrip("/")
+        raw_base = base_url or getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434")
+        if self.backend in ("ollama", "openai_local"):
+            self.base_url = _sanitize_llm_url(raw_base).rstrip("/")
+        else:
+            self.base_url = str(raw_base).rstrip("/")
         self.ollama_model = str(ollama_model or getattr(config, "DEFAULT_OLLAMA_MODEL", "qwen3:8b"))
         self.is_qwen3 = bool(is_qwen3)
         self.cloud_model = resolve_cloud_model(self.backend, cloud_model) if self.backend in CLOUD_LLM_BACKENDS else str(
@@ -241,8 +297,6 @@ class UnifiedLLMClient:
             raise
 
     def _generate_ollama_json(self, system_msg, user_msg, json_schema=None, max_new_tokens=380, temperature=0.1):
-        import requests
-
         endpoint = f"{self.base_url}/api/chat"
         payload = {
             "model": self.ollama_model,
@@ -255,38 +309,49 @@ class UnifiedLLMClient:
             "format": json_schema if isinstance(json_schema, dict) else "json",
             "options": {"temperature": float(temperature), "num_predict": int(max_new_tokens)},
         }
-        resp = requests.post(endpoint, json=payload, timeout=90)
-        if resp.status_code == 400 and "think" in resp.text.lower():
+        resp = _post_with_retry(endpoint, payload, timeout=90)
+        if resp.status_code == 400 and "think" in payload:
             payload.pop("think", None)
-            resp = requests.post(endpoint, json=payload, timeout=90)
+            resp = _post_with_retry(endpoint, payload, timeout=90)
         if resp.status_code != 200:
             raise RuntimeError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
         data = resp.json()
         return str(((data.get("message") or {}).get("content")) or "")
 
-    def _generate_openai_local_json(self, system_msg, user_msg, max_new_tokens=380, temperature=0.1):
-        import requests
-
+    def _generate_openai_local_json(self, system_msg, user_msg, json_schema=None, max_new_tokens=380, temperature=0.1):
         if self.base_url.endswith("/chat/completions"):
             endpoint = self.base_url
         elif self.base_url.endswith("/v1"):
             endpoint = f"{self.base_url}/chat/completions"
         else:
             endpoint = f"{self.base_url}/v1/chat/completions"
+        sys_txt = str(system_msg or "")
+        if isinstance(json_schema, dict):
+            hint = _format_compact_schema_hint(json_schema)
+            if hint and "Required JSON keys:" not in sys_txt:
+                sys_txt = sys_txt + hint
+        eff_tokens = max(int(max_new_tokens), 1200) if _is_thinking_model(self.ollama_model) else int(max_new_tokens)
         payload = {
             "model": self.ollama_model,
             "messages": [
-                {"role": "system", "content": str(system_msg or "")},
+                {"role": "system", "content": sys_txt},
                 {"role": "user", "content": str(user_msg or "")},
             ],
             "temperature": float(temperature),
-            "max_tokens": int(max_new_tokens),
-            "response_format": {"type": "json_object"},
+            "max_tokens": eff_tokens,
+            "response_format": (
+                {"type": "json_schema", "json_schema": {"name": "structured_output", "schema": json_schema}}
+                if isinstance(json_schema, dict)
+                else {"type": "json_object"}
+            ),
         }
-        resp = requests.post(endpoint, json=payload, timeout=90)
+        resp = _post_with_retry(endpoint, payload, timeout=90)
+        if resp.status_code == 400 and isinstance(payload.get("response_format"), dict) and payload["response_format"].get("type") == "json_schema":
+            payload["response_format"] = {"type": "json_object"}
+            resp = _post_with_retry(endpoint, payload, timeout=90)
         if resp.status_code == 400 and "response_format" in payload:
             payload.pop("response_format", None)
-            resp = requests.post(endpoint, json=payload, timeout=90)
+            resp = _post_with_retry(endpoint, payload, timeout=90)
         if resp.status_code != 200:
             raise RuntimeError(f"Local API HTTP {resp.status_code}: {resp.text[:200]}")
         data = resp.json()
@@ -302,19 +367,22 @@ class UnifiedLLMClient:
             raise RuntimeError(f"Missing API key for '{self.backend}'. Configure it in Preferences or {env_hint}.")
 
     def _generate_gemini_json(self, system_msg, user_msg, json_schema=None, max_new_tokens=380, temperature=0.1):
-        import requests
-
         self._require_cloud_key()
-        model_id = urllib.parse.quote(self.cloud_model or "gemini-2.5-flash", safe="-._")
+        model_raw = self.cloud_model or "gemini-2.5-flash"
+        model_id = urllib.parse.quote(model_raw, safe="-._")
         endpoint = _assert_cloud_url(
             "gemini",
             f"{ALLOWED_CLOUD_ENDPOINTS['gemini']}/v1beta/models/{model_id}:generateContent",
         )
+        m_low = model_raw.lower()
+        eff_tokens = max(int(max_new_tokens) * 3, 1200) if _is_thinking_model(m_low) else int(max_new_tokens)
         gen_cfg = {
             "temperature": float(temperature),
-            "maxOutputTokens": int(max_new_tokens),
+            "maxOutputTokens": eff_tokens,
             "responseMimeType": "application/json",
         }
+        if "2.5-flash" in m_low and "pro" not in m_low:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         g_schema = _to_gemini_schema(json_schema) if isinstance(json_schema, dict) else None
         if g_schema:
             gen_cfg["responseSchema"] = g_schema
@@ -329,10 +397,11 @@ class UnifiedLLMClient:
             "x-goog-api-key": self.api_key,
         }
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
-            if resp.status_code == 400 and "responseSchema" in gen_cfg:
+            resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
+            if resp.status_code == 400 and ("responseSchema" in gen_cfg or "thinkingConfig" in gen_cfg):
                 gen_cfg.pop("responseSchema", None)
-                resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+                gen_cfg.pop("thinkingConfig", None)
+                resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
         except Exception as exc:
             raise RuntimeError(_redact_secret(exc, self.api_key)) from exc
 
@@ -347,10 +416,8 @@ class UnifiedLLMClient:
         return "\n".join(texts)
 
     def _generate_openai_compat_cloud_json(
-        self, backend, system_msg, user_msg, max_new_tokens=380, temperature=0.1
+        self, backend, system_msg, user_msg, json_schema=None, max_new_tokens=380, temperature=0.1
     ):
-        import requests
-
         self._require_cloud_key()
         base = ALLOWED_CLOUD_ENDPOINTS[backend]
         path = "/api/v1/chat/completions" if backend == "openrouter" else "/v1/chat/completions"
@@ -363,21 +430,35 @@ class UnifiedLLMClient:
             headers["HTTP-Referer"] = "http://127.0.0.1:8765"
             headers["X-Title"] = "MusicTasteAnalyzer"
 
+        sys_txt = str(system_msg or "")
+        if isinstance(json_schema, dict):
+            hint = _format_compact_schema_hint(json_schema)
+            if hint and "Required JSON keys:" not in sys_txt:
+                sys_txt = sys_txt + hint
+
+        eff_tokens = max(int(max_new_tokens) * 3, 1200) if _is_thinking_model(self.cloud_model) else int(max_new_tokens)
         payload = {
             "model": self.cloud_model,
             "messages": [
-                {"role": "system", "content": str(system_msg or "")},
+                {"role": "system", "content": sys_txt},
                 {"role": "user", "content": str(user_msg or "")},
             ],
             "temperature": float(temperature),
-            "max_tokens": int(max_new_tokens),
-            "response_format": {"type": "json_object"},
+            "max_tokens": eff_tokens,
+            "response_format": (
+                {"type": "json_schema", "json_schema": {"name": "structured_output", "schema": json_schema}}
+                if isinstance(json_schema, dict)
+                else {"type": "json_object"}
+            ),
         }
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+            resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
+            if resp.status_code == 400 and isinstance(payload.get("response_format"), dict) and payload["response_format"].get("type") == "json_schema":
+                payload["response_format"] = {"type": "json_object"}
+                resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
             if resp.status_code == 400 and "response_format" in payload:
                 payload.pop("response_format", None)
-                resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+                resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
         except Exception as exc:
             raise RuntimeError(_redact_secret(exc, self.api_key)) from exc
 
@@ -391,8 +472,6 @@ class UnifiedLLMClient:
         return str(((choices[0].get("message") or {}).get("content")) or "")
 
     def _generate_anthropic_json(self, system_msg, user_msg, json_schema=None, max_new_tokens=380, temperature=0.1):
-        import requests
-
         self._require_cloud_key()
         endpoint = _assert_cloud_url("anthropic", f"{ALLOWED_CLOUD_ENDPOINTS['anthropic']}/v1/messages")
         headers = {
@@ -420,12 +499,12 @@ class UnifiedLLMClient:
             used_tool_schema = True
 
         try:
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+            resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
             if resp.status_code == 400 and used_tool_schema:
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
                 used_tool_schema = False
-                resp = requests.post(endpoint, headers=headers, json=payload, timeout=90)
+                resp = _post_with_retry(endpoint, payload, headers=headers, timeout=90)
         except Exception as exc:
             raise RuntimeError(_redact_secret(exc, self.api_key)) from exc
 
@@ -446,7 +525,7 @@ class UnifiedLLMClient:
             )
         if self.backend == "openai_local":
             return self._generate_openai_local_json(
-                system_msg, user_msg, max_new_tokens=max_new_tokens, temperature=temperature
+                system_msg, user_msg, json_schema=json_schema, max_new_tokens=max_new_tokens, temperature=temperature
             )
         if self.backend == "gemini":
             return self._generate_gemini_json(
@@ -454,15 +533,22 @@ class UnifiedLLMClient:
             )
         if self.backend in ("openai", "openrouter"):
             return self._generate_openai_compat_cloud_json(
-                self.backend, system_msg, user_msg, max_new_tokens=max_new_tokens, temperature=temperature
+                self.backend,
+                system_msg,
+                user_msg,
+                json_schema=json_schema,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
             )
         if self.backend == "anthropic":
             return self._generate_anthropic_json(
                 system_msg, user_msg, json_schema=json_schema, max_new_tokens=max_new_tokens, temperature=temperature
             )
-        return self._generate_openvino_json(
-            system_msg, user_msg, json_schema=json_schema, max_new_tokens=max_new_tokens, temperature=temperature
-        )
+        if self.backend == "openvino":
+            return self._generate_openvino_json(
+                system_msg, user_msg, json_schema=json_schema, max_new_tokens=max_new_tokens, temperature=temperature
+            )
+        raise ValueError(f"Unsupported LLM backend: {self.backend}")
 
 
 def build_cloud_llm_client(backend, cloud_model=None, api_key=None):
@@ -495,14 +581,27 @@ def test_llm_connection(
     """Run a tiny JSON round-trip ping against the requested LLM backend (without leaking secrets)."""
     b = str(backend or "openvino").strip().lower()
     t0 = time.time()
+    if b not in ALL_LLM_BACKENDS:
+        return {
+            "ok": False,
+            "backend": b,
+            "model": "",
+            "error": f"Unsupported LLM backend: {b}",
+            "latency_ms": int(round((time.time() - t0) * 1000)),
+        }
+
     ping_schema = {
         "type": "object",
         "properties": {"ok": {"type": "boolean"}},
         "required": ["ok"],
     }
+    secret_to_redact = api_key
     try:
+        from llm_parser import extract_json_object
+
         if b in CLOUD_LLM_BACKENDS:
             client = build_cloud_llm_client(b, cloud_model=cloud_model, api_key=api_key)
+            secret_to_redact = client.api_key or api_key
             raw = client.generate_json(
                 "Return JSON only.",
                 'Reply with {"ok": true}.',
@@ -510,8 +609,8 @@ def test_llm_connection(
                 max_new_tokens=40,
                 temperature=0.0,
             )
-            parsed = json.loads(raw) if raw.strip().startswith("{") else {}
-            ok = bool(parsed.get("ok", True)) if raw.strip() else False
+            parsed = extract_json_object(raw)
+            ok = isinstance(parsed, dict) and parsed.get("ok") is True
             return {
                 "ok": ok,
                 "backend": b,
@@ -519,11 +618,10 @@ def test_llm_connection(
                 "label": client.label,
                 "capability_tier": client.capability_tier,
                 "latency_ms": int(round((time.time() - t0) * 1000)),
+                **({} if ok else {"error": "LLM ping did not return valid {\"ok\": true} JSON."}),
             }
 
         if b in ("ollama", "openai_local"):
-            from utils import _sanitize_llm_url
-
             clean_url = _sanitize_llm_url(ollama_url)
             model_name = str(ollama_model or getattr(config, "DEFAULT_OLLAMA_MODEL", "qwen3:8b")).strip()
             client = UnifiedLLMClient(
@@ -542,13 +640,16 @@ def test_llm_connection(
                 max_new_tokens=40,
                 temperature=0.0,
             )
+            parsed = extract_json_object(raw)
+            ok = isinstance(parsed, dict) and parsed.get("ok") is True
             return {
-                "ok": bool(raw.strip()),
+                "ok": ok,
                 "backend": b,
                 "model": model_name,
                 "label": client.label,
                 "capability_tier": client.capability_tier,
                 "latency_ms": int(round((time.time() - t0) * 1000)),
+                **({} if ok else {"error": "Local LLM ping did not return valid {\"ok\": true} JSON."}),
             }
 
         return {
@@ -564,6 +665,6 @@ def test_llm_connection(
             "ok": False,
             "backend": b,
             "model": resolve_cloud_model(b, cloud_model) if b in CLOUD_LLM_BACKENDS else (ollama_model or ""),
-            "error": _redact_secret(str(exc), api_key),
+            "error": _redact_secret(str(exc), secret_to_redact),
             "latency_ms": int(round((time.time() - t0) * 1000)),
         }

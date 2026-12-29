@@ -19,9 +19,16 @@ from utils import (
     atomic_output_file,
     format_audio_feature_text,
     format_camelot_label,
+    get_file_lock,
     get_track_fingerprint,
     is_real_audio_features,
 )
+
+
+def _is_finite_number(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return bool(np.isfinite(float(val)))
 
 
 def is_real_clap_model(model):
@@ -30,33 +37,33 @@ def is_real_clap_model(model):
 
 
 def _l2_normalize_vec(vec):
-    arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+    arr = np.nan_to_num(np.asarray(vec, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
     norm = float(np.linalg.norm(arr))
-    if norm > 1e-8:
+    if np.isfinite(norm) and norm > 1e-8:
         return (arr / norm).astype(np.float32)
     return arr
 
 
 def _l2_normalize_rows(mat):
-    arr = np.asarray(mat, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(mat, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if arr.ndim == 1:
         arr = arr.reshape(1, -1)
     if len(arr) == 0:
         return arr
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    norms = np.where(norms > 1e-8, norms, 1.0)
+    norms = np.where(np.isfinite(norms) & (norms > 1e-8), norms, 1.0)
     return (arr / norms).astype(np.float32)
 
 
 def _standardize(values):
-    arr = np.asarray(values, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(values, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     n = len(arr)
     if n == 0:
         return arr
     mean = float(np.mean(arr))
     if n >= 3:
         std = float(np.std(arr))
-        if std > 1e-6:
+        if np.isfinite(std) and std > 1e-6:
             return ((arr - mean) / std).astype(np.float32)
     return (arr - mean).astype(np.float32)
 
@@ -84,10 +91,28 @@ def save_raw_clap_audio_cache(cache_dict, stage2_dir=None):
     if not cache_dict:
         return
     cache_path = os.path.join(stage2_dir or STAGE2_DIR, "clap_audio_cache.npz")
-    fps = np.array(list(cache_dict.keys()))
-    vecs = np.vstack([np.asarray(cache_dict[k], dtype=np.float32) for k in cache_dict]).astype(np.float32)
-    with atomic_output_file(cache_path, binary=True) as f:
-        np.savez(f, fingerprints=fps, vectors=vecs)
+    valid_keys = []
+    valid_vecs = []
+    target_dim = None
+    for k, raw_v in cache_dict.items():
+        if raw_v is None:
+            continue
+        arr = np.asarray(raw_v, dtype=np.float32).reshape(-1)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            continue
+        if target_dim is None:
+            target_dim = arr.size
+        if arr.size != target_dim:
+            continue
+        valid_keys.append(str(k))
+        valid_vecs.append(arr)
+    if not valid_keys:
+        return
+    fps = np.array(valid_keys)
+    vecs = np.vstack(valid_vecs).astype(np.float32)
+    with get_file_lock(cache_path):
+        with atomic_output_file(cache_path, binary=True) as f:
+            np.savez(f, fingerprints=fps, vectors=vecs)
 
 
 def compute_subcluster_centroid(local_embeddings, local_ids, local_meta, cluster_id, sub_cluster_id):
@@ -108,16 +133,26 @@ def compute_subcluster_centroid(local_embeddings, local_ids, local_meta, cluster
             continue
         if info.get("cluster_id") == cid_target and info.get("sub_cluster_id") == sid_target:
             matching_indices.append(idx)
-            weights.append(max(0.05, float(info.get("recency_weight") or 1.0)))
+            raw_rw = info.get("recency_weight")
+            if raw_rw is None:
+                rw_val = 1.0
+            else:
+                try:
+                    rw_val = float(raw_rw)
+                    if not np.isfinite(rw_val):
+                        rw_val = 1.0
+                except (TypeError, ValueError):
+                    rw_val = 1.0
+            weights.append(max(0.03, rw_val))
 
     if not matching_indices:
         return None, []
 
-    sub_vecs = np.asarray(local_embeddings[matching_indices], dtype=np.float64)
+    sub_vecs = np.nan_to_num(np.asarray(local_embeddings[matching_indices], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     w_arr = np.asarray(weights, dtype=np.float64)
     centroid = np.average(sub_vecs, axis=0, weights=w_arr)
     norm = float(np.linalg.norm(centroid))
-    if norm > 1e-8:
+    if np.isfinite(norm) and norm > 1e-8:
         centroid = centroid / norm
     return centroid.astype(np.float32), matching_indices
 
@@ -156,9 +191,10 @@ def score_local_library_candidates(
     raw_audio_cache=None,
     is_clap=False,
     taste_weight=0.30,
+    recency_blend=0.20,
 ):
     """
-    Score local library candidates against prompt and taste centroid.
+    Score local library candidates against prompt, taste centroid, and recency weight.
     When CLAP + raw audio vectors are available, scores prompts directly against raw
     CLAP audio vectors while scoring taste similarity in Stage 2's centered space.
     """
@@ -167,15 +203,37 @@ def score_local_library_candidates(
 
     tw = max(0.0, min(1.0, float(taste_weight)))
     pw = 1.0 - tw
+    rb = max(0.0, min(0.5, float(recency_blend)))
     p_norm = _l2_normalize_vec(prompt_vec)
     t_norm = _l2_normalize_vec(taste_vec)
     sub_embs = _l2_normalize_rows(local_embeddings[valid_indices])
     dim = sub_embs.shape[1]
 
+    rec_raw = np.empty(len(valid_indices), dtype=np.float32)
+    for pos, orig_idx in enumerate(valid_indices):
+        tid = str(local_ids[orig_idx])
+        info = local_meta.get(tid) or {}
+        rw_val = info.get("recency_weight")
+        if rw_val is None:
+            rec_raw[pos] = 1.0
+        else:
+            try:
+                f_rw = float(rw_val)
+                rec_raw[pos] = max(0.0, f_rw) if np.isfinite(f_rw) else 1.0
+            except (TypeError, ValueError):
+                rec_raw[pos] = 1.0
+    rec_log = np.log1p(rec_raw).astype(np.float32)
+    has_rec_var = bool(rb > 0.0 and len(rec_log) > 1 and float(np.ptp(rec_log)) > 1e-6)
+
     if not is_clap or not raw_audio_cache or len(p_norm) != dim:
         target = _l2_normalize_vec((pw * p_norm) + (tw * t_norm))
         combined = (sub_embs @ target).astype(np.float32)
         raw_prompt_sims = (sub_embs @ p_norm).astype(np.float32)
+        if has_rec_var:
+            r_min = float(np.min(rec_log))
+            r_span = float(np.ptp(rec_log))
+            rec_norm = ((rec_log - r_min) / r_span).astype(np.float32)
+            combined = (((1.0 - rb) * combined) + (rb * rec_norm)).astype(np.float32)
         return combined, raw_prompt_sims
 
     taste_sims = (sub_embs @ t_norm).astype(np.float32)
@@ -200,6 +258,11 @@ def score_local_library_candidates(
         target = _l2_normalize_vec((pw * p_norm) + (tw * t_norm))
         combined = (sub_embs @ target).astype(np.float32)
         raw_prompt_sims = (sub_embs @ p_norm).astype(np.float32)
+        if has_rec_var:
+            r_min = float(np.min(rec_log))
+            r_span = float(np.ptp(rec_log))
+            rec_norm = ((rec_log - r_min) / r_span).astype(np.float32)
+            combined = (((1.0 - rb) * combined) + (rb * rec_norm)).astype(np.float32)
         return combined, raw_prompt_sims
 
     if missing_positions:
@@ -209,7 +272,12 @@ def score_local_library_candidates(
 
     z_prompt = _standardize(prompt_sims)
     z_taste = _standardize(taste_sims)
-    combined = ((pw * z_prompt) + (tw * z_taste)).astype(np.float32)
+    base_combined = ((pw * z_prompt) + (tw * z_taste)).astype(np.float32)
+    if has_rec_var:
+        z_rec = _standardize(rec_log)
+        combined = (((1.0 - rb) * base_combined) + (rb * z_rec)).astype(np.float32)
+    else:
+        combined = base_combined
     return combined, prompt_sims
 
 
@@ -221,7 +289,7 @@ def compute_scored_mmr(relevance_scores, candidate_embeddings, top_k, lambda_par
     if top_k <= 0 or n_items == 0:
         return []
 
-    rel_raw = np.asarray(relevance_scores, dtype=np.float64).reshape(-1)
+    rel_raw = np.nan_to_num(np.asarray(relevance_scores, dtype=np.float64).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
     if len(rel_raw) != n_items:
         raise ValueError("relevance_scores length must match candidate_embeddings.")
 
@@ -242,7 +310,7 @@ def compute_scored_mmr(relevance_scores, candidate_embeddings, top_k, lambda_par
     selected.append(best_first)
     unselected.remove(best_first)
 
-    embs = np.asarray(candidate_embeddings, dtype=np.float64)
+    embs = np.nan_to_num(np.asarray(candidate_embeddings, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     while len(selected) < top_k and unselected:
         sub_vecs = embs[unselected]
         sel_vecs = embs[selected]
@@ -269,18 +337,18 @@ def _passes_relaxed_constraints(af, constraints):
     energy = af.get("energy")
     valence = af.get("valence")
 
-    if min_bpm and isinstance(bpm, (int, float)) and float(bpm) < (float(min_bpm) * 0.85):
+    if _is_finite_number(min_bpm) and float(min_bpm) > 0 and _is_finite_number(bpm) and float(bpm) < (float(min_bpm) * 0.85):
         return False
-    if max_bpm and isinstance(bpm, (int, float)) and float(bpm) > (float(max_bpm) * 1.15):
+    if _is_finite_number(max_bpm) and float(max_bpm) > 0 and _is_finite_number(bpm) and float(bpm) > (float(max_bpm) * 1.15):
         return False
-    if target_energy is not None and isinstance(energy, (int, float)):
+    if _is_finite_number(target_energy) and _is_finite_number(energy):
         te = float(target_energy)
         ev = float(energy)
         if te >= 0.7 and ev < 0.40:
             return False
         if te <= 0.4 and ev > 0.65:
             return False
-    if target_valence is not None and isinstance(valence, (int, float)):
+    if _is_finite_number(target_valence) and _is_finite_number(valence):
         tv = float(target_valence)
         vv = float(valence)
         if tv >= 0.7 and vv < 0.35:
@@ -327,6 +395,7 @@ def verify_and_rerank_discovery_candidates(
     taste_weight=0.30,
     constraints=None,
     log_cb=None,
+    cancel_event=None,
 ):
     """
     Fetch 30s Deezer previews + DSP telemetry for top discovery finalists, run CLAP audio
@@ -342,8 +411,11 @@ def verify_and_rerank_discovery_candidates(
     if not candidates or not is_real_clap_model(embed_model):
         return list(candidates or []), stats
 
+    from agent_dj import check_cancelled
     import clap_embedder
     import deezer_audio_client as dz
+
+    check_cancelled(cancel_event)
 
     cap = max(1, int(max_verify or 30))
     pick_indices = [i for i, c in enumerate(candidates) if c.get("source") == "AI Curator Pick"]
@@ -376,6 +448,9 @@ def verify_and_rerank_discovery_candidates(
         artist = cand.get("artist", "")
         fp = get_track_fingerprint(name, artist)
 
+        if cancel_event is not None and cancel_event.is_set():
+            return pos, fp, None, None, None, [], False
+
         with cache_lock:
             cached_raw = raw_audio_cache.get(fp)
             cached_dz = deezer_cache.get(fp)
@@ -397,9 +472,10 @@ def verify_and_rerank_discovery_candidates(
 
         if cached_dz is None or (isinstance(cached_dz, dict) and not cached_dz.get("found") and cached_dz.get("v") != 2):
             cached_dz = dz.search_deezer_track(name, artist, cache=None)
-            with cache_lock:
-                deezer_cache[fp] = cached_dz
-                dz_dirty = True
+            if isinstance(cached_dz, dict) and not cached_dz.get("transient_error"):
+                with cache_lock:
+                    deezer_cache[fp] = cached_dz
+                    dz_dirty = True
 
         wav = None
         if isinstance(cached_dz, dict) and cached_dz.get("found"):
@@ -442,10 +518,18 @@ def verify_and_rerank_discovery_candidates(
 
     fetched_rows = [None] * len(checked_cands)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futs = [pool.submit(_resolve_one, pos) for pos in range(len(checked_cands))]
-        for fut in as_completed(futs):
-            row = fut.result()
-            fetched_rows[row[0]] = row
+        fut_to_pos = {pool.submit(_resolve_one, pos): pos for pos in range(len(checked_cands))}
+        for fut in as_completed(fut_to_pos):
+            pos = fut_to_pos[fut]
+            try:
+                row = fut.result()
+                fetched_rows[row[0]] = row
+            except Exception:
+                cand = checked_cands[pos]
+                fp = get_track_fingerprint(cand.get("name", ""), cand.get("artist", ""))
+                fetched_rows[pos] = (pos, fp, None, None, None, [], False)
+
+    check_cancelled(cancel_event)
 
     device = getattr(embed_model, "_clap_device", None) or "cpu"
     audio_vecs = {}
@@ -453,6 +537,7 @@ def verify_and_rerank_discovery_candidates(
     text_fallback_positions = []
 
     for pos, fp, cached_raw, wav, dsp_af, dz_genres, is_hit in fetched_rows:
+        check_cancelled(cancel_event)
         cand = checked_cands[pos]
         had_missing_af = cand.get("bpm") is None or cand.get("energy") is None or cand.get("valence") is None
         changed_dsp, changed_genres = _apply_dsp_and_genres_to_candidate(cand, dsp_af, dz_genres)
@@ -474,7 +559,7 @@ def verify_and_rerank_discovery_candidates(
                     wav, embed_tokenizer, embed_model, device=device, max_windows=3, sr=48000
                 )
                 vec_norm = _l2_normalize_vec(vec)
-                if len(vec_norm) == dim:
+                if len(vec_norm) == dim and np.all(np.isfinite(vec_norm)):
                     audio_vecs[pos] = vec_norm
                     raw_audio_cache[fp] = vec_norm
                     raw_dirty = True
@@ -502,6 +587,7 @@ def verify_and_rerank_discovery_candidates(
 
     text_vecs = {}
     if text_fallback_positions:
+        check_cancelled(cancel_event)
         try:
             fb_texts = [
                 build_clap_candidate_text(
@@ -528,6 +614,9 @@ def verify_and_rerank_discovery_candidates(
 
     prompt_sims = np.zeros(len(checked_cands), dtype=np.float32)
     taste_sims = np.zeros(len(checked_cands), dtype=np.float32)
+    audio_positions = []
+    text_positions = []
+    failed_positions = []
 
     for pos, cand in enumerate(checked_cands):
         if pos in audio_vecs:
@@ -539,6 +628,7 @@ def verify_and_rerank_discovery_candidates(
             cand["prompt_match"] = round(p_sim, 3)
             prompt_sims[pos] = p_sim
             taste_sims[pos] = t_sim
+            audio_positions.append(pos)
         elif pos in text_vecs:
             tvec = text_vecs[pos]
             p_sim = float(np.dot(p_norm, tvec))
@@ -547,14 +637,30 @@ def verify_and_rerank_discovery_candidates(
             cand["prompt_match"] = round(p_sim, 3)
             prompt_sims[pos] = p_sim
             taste_sims[pos] = t_sim
+            text_positions.append(pos)
         else:
             cand["audio_verified"] = False
+            failed_positions.append(pos)
 
     tw = max(0.0, min(1.0, float(taste_weight)))
     pw = 1.0 - tw
-    z_prompt = _standardize(prompt_sims)
-    z_taste = _standardize(taste_sims)
-    combined = (pw * z_prompt) + (tw * z_taste)
+    # Standardize audio-verified and text-fallback tracks in separate modality cohorts
+    # so CLAP's text-text cosine scale (~0.6-0.8) never outranks genuine text-audio (~0.25-0.45).
+    combined = np.zeros(len(checked_cands), dtype=np.float32)
+    scored_positions = []
+    for cohort in (audio_positions, text_positions):
+        if not cohort:
+            continue
+        idx_arr = np.asarray(cohort, dtype=np.int64)
+        z_p = _standardize(prompt_sims[idx_arr])
+        z_t = _standardize(taste_sims[idx_arr])
+        combined[idx_arr] = ((pw * z_p) + (tw * z_t)).astype(np.float32)
+        scored_positions.extend(cohort)
+
+    if failed_positions:
+        floor_val = (float(np.min(combined[scored_positions])) - 0.50) if scored_positions else -1.0
+        for pos in failed_positions:
+            combined[pos] = floor_val
 
     for pos, cand in enumerate(checked_cands):
         if not cand.get("audio_verified"):
@@ -625,22 +731,20 @@ def build_stratified_curator_shortlist(
         new_slots = min(cap, len(clean_new))
         local_slots = min(len(clean_local), max(0, cap - new_slots))
     else:
-        desired_new = min(len(clean_new), max(min(len(clean_new), t_new + 2), round(cap * (t_new / float(t_size)))))
-        desired_local = min(len(clean_local), max(min(len(clean_local), t_local + 2), round(cap * (t_local / float(t_size)))))
-        if desired_local + desired_new > cap:
-            local_slots = min(desired_local, max(0, cap - desired_new))
-            new_slots = min(len(clean_new), cap - local_slots)
-        else:
-            local_slots = desired_local
-            new_slots = desired_new
-            rem = cap - (local_slots + new_slots)
-            if rem > 0 and len(clean_new) > new_slots:
-                add_new = min(rem, len(clean_new) - new_slots)
-                new_slots += add_new
-                rem -= add_new
-            if rem > 0 and len(clean_local) > local_slots:
-                add_loc = min(rem, len(clean_local) - local_slots)
-                local_slots += add_loc
+        prop_local = max(1, int(round(cap * (t_local / float(t_size)))))
+        if prop_local >= cap and cap > 1:
+            prop_local = cap - 1
+        prop_new = max(1, cap - prop_local)
+        local_slots = min(len(clean_local), prop_local)
+        new_slots = min(len(clean_new), prop_new)
+        rem = cap - (local_slots + new_slots)
+        if rem > 0 and len(clean_new) > new_slots:
+            add_new = min(rem, len(clean_new) - new_slots)
+            new_slots += add_new
+            rem -= add_new
+        if rem > 0 and len(clean_local) > local_slots:
+            add_loc = min(rem, len(clean_local) - local_slots)
+            local_slots += add_loc
 
     picked_local = clean_local[:local_slots]
     rem_local = clean_local[local_slots:]

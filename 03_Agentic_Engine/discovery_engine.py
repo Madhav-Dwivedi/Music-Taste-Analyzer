@@ -1,7 +1,9 @@
 import argparse
 import datetime
 import gc
+import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -36,7 +38,13 @@ from audio_scorer import (
     score_local_library_candidates,
     verify_and_rerank_discovery_candidates,
 )
-from llm_parser import get_llm, parse_prompt, parse_refinement_instruction, vibe_check_playlist
+from llm_parser import (
+    _query_matches_exclusions,
+    get_llm,
+    parse_prompt,
+    parse_refinement_instruction,
+    vibe_check_playlist,
+)
 from stage1_extractor import authenticate_spotify
 from utils import (
     add_items_to_spotify_playlist,
@@ -52,6 +60,9 @@ from utils import (
     get_disliked_sets,
     get_effective_preferences,
     get_liked_ids,
+    get_llm_api_key,
+    get_ordered_disliked_ids,
+    get_ordered_liked_ids,
     get_track_fingerprint,
     get_track_provider,
     get_user_playback_queue,
@@ -77,6 +88,109 @@ _OPERATOR_STOP_RE = re.compile(
 )
 
 LAST_PL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_generated_playlist.json")
+
+
+def _safe_float(val, default):
+    if val is None or isinstance(val, bool):
+        return float(default)
+    try:
+        out = float(val)
+        return out if math.isfinite(out) else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _is_insufficient_scope_403(exc):
+    msg = str(exc or "").lower()
+    status = getattr(exc, "http_status", None)
+    is_403 = (status == 403) or ("403" in msg) or ("forbidden" in msg)
+    if not is_403:
+        return False
+    return any(tok in msg for tok in ("insufficient client scope", "scope", "permission"))
+
+
+def _title_artist_match(cand_name, cand_artists, target_name, target_artist):
+    c_name = str(cand_name or "").strip()
+    t_name = str(target_name or "").strip()
+    if not c_name or not t_name:
+        return False
+    if get_track_fingerprint(c_name, cand_artists) == get_track_fingerprint(t_name, target_artist):
+        return True
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", re.sub(r"\s*\([^)]*\)", "", str(s or "").lower())).strip()
+    cn = norm(c_name)
+    tn = norm(t_name)
+    if not cn or not tn:
+        return False
+    c_toks = set(cn.split())
+    t_toks = set(tn.split())
+    title_ok = (cn == tn) or (tn in cn) or (cn in tn) or (
+        bool(t_toks) and (len(c_toks & t_toks) / float(len(t_toks)) >= 0.6)
+    )
+    if not title_ok:
+        return False
+    ta = norm(str(target_artist or "").split(",")[0])
+    if not ta:
+        return True
+    ca_join = norm(" ".join(cand_artists) if isinstance(cand_artists, list) else str(cand_artists or ""))
+    if ta in ca_join or ca_join in ta:
+        return True
+    ta_toks = set(ta.split())
+    ca_toks = set(ca_join.split())
+    return bool(ta_toks) and (len(ta_toks & ca_toks) / float(len(ta_toks)) >= 0.5)
+
+
+def _spotify_search_safe(sp, query, limit=10, offset=0, sp_lock=None, rate_limited_event=None, log_cb=None):
+    """Execute a Spotify track search with case-insensitive Retry-After backoff and rate-limit propagation."""
+    if sp is None or not query or (rate_limited_event is not None and rate_limited_event.is_set()):
+        return []
+    for attempt in range(3):
+        if rate_limited_event is not None and rate_limited_event.is_set():
+            return []
+        try:
+            if sp_lock is not None:
+                with sp_lock:
+                    res = sp.search(q=query, type="track", limit=limit, offset=offset)
+            else:
+                res = sp.search(q=query, type="track", limit=limit, offset=offset)
+            return ((res or {}).get("tracks") or {}).get("items") or []
+        except Exception as exc:
+            msg = str(exc)
+            status = getattr(exc, "http_status", None)
+            headers = getattr(exc, "headers", None) or {}
+            is_429 = (status == 429) or ("429" in msg)
+            if is_429:
+                raw_ra = None
+                if hasattr(headers, "items"):
+                    for hk, hv in headers.items():
+                        if str(hk).lower() == "retry-after":
+                            raw_ra = hv
+                            break
+                elif hasattr(headers, "get"):
+                    raw_ra = headers.get("Retry-After") or headers.get("retry-after")
+                try:
+                    retry_after = float(raw_ra) if raw_ra is not None else 2.0
+                except (TypeError, ValueError):
+                    retry_after = 2.0
+                if "QUOTA_EXCEEDED" in msg.upper() or retry_after > 20.0 or attempt >= 2:
+                    if rate_limited_event is not None:
+                        rate_limited_event.set()
+                    if log_cb is not None:
+                        try:
+                            log_cb(
+                                f"      ⚠️ Spotify rate/quota limit reached (Retry-After={retry_after:.0f}s); stopping Spotify search and using collected tracks."
+                            )
+                        except Exception:
+                            pass
+                    return []
+                time.sleep(min(10.0, max(1.0, retry_after)))
+                continue
+            if log_cb is not None:
+                try:
+                    log_cb(f"      ⚠️ Search query '{query}' (offset={offset}) warning: {exc}")
+                except Exception:
+                    pass
+            return []
+    return []
 
 
 def load_user_vectors():
@@ -170,31 +284,45 @@ def embed_texts(texts, tokenizer, model):
         return torch.nn.functional.normalize(sentence_embeddings, p=2, dim=1).detach().cpu().numpy()
 
 
-def compute_mmr(target_vec, candidate_embeddings, top_k, lambda_param=0.65):
-    """Maximal Marginal Relevance (MMR) for diverse track selection."""
+def compute_mmr(target_vec, candidate_embeddings, top_k, lambda_param=0.65, recency_weights=None, recency_blend=0.20):
+    """Maximal Marginal Relevance (MMR) for diverse track selection with optional recency bias."""
     import numpy as np
     from sklearn.metrics.pairwise import cosine_similarity
 
     n_items = len(candidate_embeddings)
     if top_k <= 0 or n_items == 0:
         return []
-    if n_items <= top_k:
-        return list(range(n_items))
 
-    sims_to_target = cosine_similarity([target_vec], candidate_embeddings)[0]
+    t_vec = np.nan_to_num(np.asarray(target_vec, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    embs = np.nan_to_num(np.asarray(candidate_embeddings, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    sims_to_target = cosine_similarity([t_vec], embs)[0]
+    rel_scores = sims_to_target
+
+    rb = max(0.0, min(0.5, float(recency_blend)))
+    if recency_weights is not None and len(recency_weights) == n_items and rb > 0.0:
+        rw_arr = np.maximum(0.0, np.nan_to_num(np.asarray(recency_weights, dtype=np.float64), nan=1.0, posinf=1.0, neginf=0.0))
+        rec_log = np.log1p(rw_arr)
+        span = float(np.ptp(rec_log))
+        if span > 1e-6:
+            rec_norm = (rec_log - float(np.min(rec_log))) / span
+            rel_scores = ((1.0 - rb) * sims_to_target) + (rb * rec_norm)
+
+    if n_items <= top_k:
+        return np.argsort(rel_scores)[::-1].tolist()
+
     selected = []
     unselected = list(range(n_items))
 
-    best_first = int(np.argmax(sims_to_target))
+    best_first = int(np.argmax(rel_scores))
     selected.append(best_first)
     unselected.remove(best_first)
 
     while len(selected) < top_k and unselected:
-        sub_vecs = candidate_embeddings[unselected]
-        sel_vecs = candidate_embeddings[selected]
+        sub_vecs = embs[unselected]
+        sel_vecs = embs[selected]
         sims_to_selected = cosine_similarity(sub_vecs, sel_vecs)
         max_sims_to_sel = np.max(sims_to_selected, axis=1)
-        target_sims = sims_to_target[unselected]
+        target_sims = rel_scores[unselected]
 
         mmr_scores = (lambda_param * target_sims) - ((1.0 - lambda_param) * max_sims_to_sel)
         best_pos = int(np.argmax(mmr_scores))
@@ -209,7 +337,12 @@ def format_spotify_query(q_str):
     if not q_str or not isinstance(q_str, str):
         return ""
     cleaned = q_str.strip()
-    return _OPERATOR_STOP_RE.sub(lambda m: f'{m.group(1).lower()}:"{m.group(2).strip()}"', cleaned)
+
+    def _quote_op(m):
+        val = m.group(2).replace('"', "").strip()
+        return f'{m.group(1).lower()}:"{val}"'
+
+    return _OPERATOR_STOP_RE.sub(_quote_op, cleaned)
 
 
 def format_ytm_query(q_str):
@@ -351,7 +484,7 @@ def select_balanced_indices(
         pa = artist.split(",")[0].strip().lower() if artist else "unknown"
         is_local = tr.get("source") == "Local Library"
 
-        if tid in seen_ids or fp in seen_fps:
+        if (tid is not None and tid in seen_ids) or fp in seen_fps:
             return False
         if artist_counts.get(pa, 0) >= max_per_artist:
             return False
@@ -361,7 +494,8 @@ def select_balanced_indices(
             if not is_local and picked_new >= new_cap:
                 return False
 
-        seen_ids.add(tid)
+        if tid is not None:
+            seen_ids.add(tid)
         seen_fps.add(fp)
         artist_counts[pa] = artist_counts.get(pa, 0) + 1
         if is_local:
@@ -417,26 +551,22 @@ def resolve_tracks_for_spotify(tracks, sp):
             target_fp = get_track_fingerprint(name, artist)
             target_clean = re.sub(r"[^a-z0-9]+", " ", clean_title.lower()).strip()
             target_art_low = primary_artist.lower()
-            try:
-                res = sp.search(q=query, type="track", limit=5)
-                items = ((res or {}).get("tracks") or {}).get("items") or []
-                for cand in items:
-                    if not isinstance(cand, dict) or not is_valid_spotify_id(cand.get("id")):
-                        continue
-                    c_name = str(cand.get("name") or "")
-                    c_artists = [a.get("name", "") for a in (cand.get("artists") or []) if isinstance(a, dict)]
-                    c_fp = get_track_fingerprint(c_name, c_artists)
-                    if c_fp == target_fp:
-                        matched_id = cand["id"]
-                        break
-                    c_clean = re.sub(r"\s*\([^)]*\)", "", c_name).lower()
-                    c_clean = re.sub(r"[^a-z0-9]+", " ", c_clean).strip()
-                    c_art_join = " ".join(c_artists).lower()
-                    if target_clean and c_clean == target_clean and (not target_art_low or target_art_low in c_art_join):
-                        matched_id = cand["id"]
-                        break
-            except Exception:
-                matched_id = None
+            items = _spotify_search_safe(sp, query, limit=5, offset=0)
+            for cand in items:
+                if not isinstance(cand, dict) or not is_valid_spotify_id(cand.get("id")):
+                    continue
+                c_name = str(cand.get("name") or "")
+                c_artists = [a.get("name", "") for a in (cand.get("artists") or []) if isinstance(a, dict)]
+                c_fp = get_track_fingerprint(c_name, c_artists)
+                if c_fp == target_fp:
+                    matched_id = cand["id"]
+                    break
+                c_clean = re.sub(r"\s*\([^)]*\)", "", c_name).lower()
+                c_clean = re.sub(r"[^a-z0-9]+", " ", c_clean).strip()
+                c_art_join = " ".join(c_artists).lower()
+                if target_clean and c_clean == target_clean and (not target_art_low or target_art_low in c_art_join):
+                    matched_id = cand["id"]
+                    break
 
         if matched_id:
             uris.append(f"spotify:track:{matched_id}")
@@ -549,9 +679,9 @@ def export_to_spotify(playlist_data, sp=None, public=False, target_playlist_id=N
         if not isinstance(t, dict):
             continue
         sp_id = t.get("spotify_id")
-        if sp_id and not is_valid_ytm_id(str(sp_id)):
+        if is_valid_spotify_id(sp_id):
             track_uris.append(f"spotify:track:{sp_id}")
-        elif t.get("id") and not is_valid_ytm_id(str(t["id"])):
+        elif is_valid_spotify_id(t.get("id")):
             track_uris.append(f"spotify:track:{t['id']}")
     if not track_uris:
         print("❌ Cannot export: playlist contains no valid Spotify track IDs (use Cross-Platform Transfer for YTM tracks).")
@@ -581,8 +711,7 @@ def export_to_spotify(playlist_data, sp=None, public=False, target_playlist_id=N
             print(f"✅ Success! Check your Spotify app. Link: {pl_url}")
             return pl_url
         except Exception as e:
-            err_str = str(e)
-            if attempt == 0 and ("403" in err_str or "Forbidden" in err_str):
+            if attempt == 0 and _is_insufficient_scope_403(e):
                 print("⚠️ Cache token missing playlist write scopes. Clearing cache and re-authenticating...")
                 if os.path.exists(cache_file):
                     try:
@@ -604,6 +733,7 @@ class WarmDiscoverySession:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._gen_lock = threading.RLock()
         self.embed_tokenizer = None
         self.embed_model = None
         self.pipe = None
@@ -679,19 +809,36 @@ class WarmDiscoverySession:
             return
 
         self._log("[WarmSession] Loading Stage 2 Vector Matrices...", log_cb)
-        self.local_embeddings, self.local_ids, self.local_meta = load_user_vectors()
+        embs, ids, meta = load_user_vectors()
+        embs = np.nan_to_num(np.asarray(embs, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         summary = load_json_safe(os.path.join(STAGE2_DIR, "taste_profile_summary.json")) or {}
-        self.master_centroid = np.array(summary["master_taste_centroid"], dtype=float)
-        self.clusters = summary.get("clusters") or []
+        raw_centroid = summary.get("master_taste_centroid") if isinstance(summary, dict) else None
+        if not isinstance(raw_centroid, list) or not raw_centroid:
+            raise ValueError("Missing or invalid master_taste_centroid in taste_profile_summary.json. Re-run Stage 2.")
+        centroid = np.nan_to_num(np.asarray(raw_centroid, dtype=float).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0)
+        if embs.ndim == 2 and len(centroid) != embs.shape[1]:
+            raise ValueError(
+                f"Stage 2 dimension mismatch: embeddings have {embs.shape[1]} dims but master_taste_centroid has {len(centroid)}."
+            )
 
-        self.local_id_set = set(self.local_ids)
-        self.local_fps = set()
-        for tid, info in self.local_meta.items():
-            self.local_id_set.add(str(tid))
-            for alt_id in info.get("alt_ids") or []:
-                self.local_id_set.add(str(alt_id))
-            self.local_fps.add(get_track_fingerprint(info.get("name", ""), info.get("artists", "")))
-        self._vectors_sig = sig
+        local_id_set = set(ids)
+        local_fps = set()
+        for tid, info in meta.items():
+            local_id_set.add(str(tid))
+            if isinstance(info, dict):
+                for alt_id in info.get("alt_ids") or []:
+                    local_id_set.add(str(alt_id))
+                local_fps.add(get_track_fingerprint(info.get("name", ""), info.get("artists", "")))
+
+        with self._lock:
+            self.local_embeddings = embs
+            self.local_ids = ids
+            self.local_meta = meta
+            self.master_centroid = centroid
+            self.clusters = summary.get("clusters") or []
+            self.local_id_set = local_id_set
+            self.local_fps = local_fps
+            self._vectors_sig = sig
 
     def get_status(self):
         with self._lock:
@@ -802,13 +949,20 @@ class WarmDiscoverySession:
 
     def _current_llm_pref_sig(self):
         prefs = get_effective_preferences()
+        backend = prefs.get("llm_backend", "openvino")
+        key_hash = ""
+        if backend in ("gemini", "openai", "anthropic", "openrouter"):
+            raw_key = get_llm_api_key(backend) or ""
+            if raw_key:
+                key_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
         return (
-            prefs.get("llm_backend", "openvino"),
+            backend,
             prefs.get("llm_model_key", "auto"),
             prefs.get("llm_device", "auto"),
             prefs.get("ollama_url", ""),
             prefs.get("ollama_model", ""),
             prefs.get("cloud_model", ""),
+            key_hash,
         )
 
     def _build_taste_context(self, selected_cluster=None, selected_subcluster=None, provider="spotify"):
@@ -846,42 +1000,30 @@ class WarmDiscoverySession:
 
         meta = self.local_meta or {}
         if meta:
-            art_weights = {}
-            track_rows = []
-            for info in meta.values():
-                if not isinstance(info, dict) or info.get("excluded_from_taste"):
-                    continue
-                if target_cid is not None and info.get("cluster_id") != target_cid:
-                    continue
-                if target_sid is not None and info.get("sub_cluster_id") != target_sid:
-                    continue
-                rw = float(info.get("recency_weight") or 1.0)
-                prim_art = str(info.get("artists") or "").split(",")[0].strip()
-                if prim_art and prim_art.lower() != "unknown":
-                    art_weights[prim_art] = art_weights.get(prim_art, 0.0) + rw
-                track_rows.append((rw, str(info.get("name") or ""), str(info.get("artists") or "")))
+            def _collect_context_rows(filter_cid=None, filter_sid=None):
+                aw = {}
+                rows = []
+                for info in meta.values():
+                    if not isinstance(info, dict) or info.get("excluded_from_taste"):
+                        continue
+                    if filter_cid is not None and info.get("cluster_id") != filter_cid:
+                        continue
+                    if filter_sid is not None and info.get("sub_cluster_id") != filter_sid:
+                        continue
+                    raw_rw = info.get("recency_weight")
+                    rw = 1.0 if raw_rw is None else max(0.0, _safe_float(raw_rw, 1.0))
+                    prim_art = str(info.get("artists") or "").split(",")[0].strip()
+                    if prim_art and prim_art.lower() != "unknown":
+                        # Sublinear per-track contribution so large album saves do not drown out top artists
+                        aw[prim_art] = aw.get(prim_art, 0.0) + math.log1p(rw)
+                    rows.append((rw, str(info.get("name") or ""), str(info.get("artists") or "")))
+                return aw, rows
 
+            art_weights, track_rows = _collect_context_rows(target_cid, target_sid)
             if target_sid is not None and not track_rows:
-                for info in meta.values():
-                    if not isinstance(info, dict) or info.get("excluded_from_taste"):
-                        continue
-                    if target_cid is not None and info.get("cluster_id") != target_cid:
-                        continue
-                    rw = float(info.get("recency_weight") or 1.0)
-                    prim_art = str(info.get("artists") or "").split(",")[0].strip()
-                    if prim_art and prim_art.lower() != "unknown":
-                        art_weights[prim_art] = art_weights.get(prim_art, 0.0) + rw
-                    track_rows.append((rw, str(info.get("name") or ""), str(info.get("artists") or "")))
-
+                art_weights, track_rows = _collect_context_rows(target_cid, None)
             if target_cid is not None and not track_rows:
-                for info in meta.values():
-                    if not isinstance(info, dict) or info.get("excluded_from_taste"):
-                        continue
-                    rw = float(info.get("recency_weight") or 1.0)
-                    prim_art = str(info.get("artists") or "").split(",")[0].strip()
-                    if prim_art and prim_art.lower() != "unknown":
-                        art_weights[prim_art] = art_weights.get(prim_art, 0.0) + rw
-                    track_rows.append((rw, str(info.get("name") or ""), str(info.get("artists") or "")))
+                art_weights, track_rows = _collect_context_rows(None, None)
 
             top_arts = [a for a, _ in sorted(art_weights.items(), key=lambda x: x[1], reverse=True)[:15]]
             if top_arts:
@@ -896,12 +1038,18 @@ class WarmDiscoverySession:
     def warm_up(self, load_llm=False, log_cb=None):
         from npu_vectorizer import get_openvino_model
 
-        with self._lock:
+        with self._gen_lock:
             target_backend = get_vectors_backend()
-            cur_is_clap = is_real_clap_model(self.embed_model) if self.embed_model is not None else None
+            with self._lock:
+                cur_embed = self.embed_model
+                cur_tok = self.embed_tokenizer
+                cur_pipe = self.pipe
+                cur_llm_sig = self.llm_config_sig
+
+            cur_is_clap = is_real_clap_model(cur_embed) if cur_embed is not None else None
             need_reload_embedder = (
-                self.embed_model is None
-                or self.embed_tokenizer is None
+                cur_embed is None
+                or cur_tok is None
                 or (target_backend == "clap" and not cur_is_clap)
                 or (target_backend != "clap" and cur_is_clap)
             )
@@ -910,31 +1058,39 @@ class WarmDiscoverySession:
                     from clap_embedder import get_clap_model
 
                     self._log("[WarmSession] Loading CLAP (512-D) Audio+Text Embedding Engine...", log_cb)
-                    self.embed_tokenizer, self.embed_model, _ = get_clap_model()
+                    new_tok, new_model, _ = get_clap_model()
                 else:
                     self._log("[WarmSession] Loading MiniLM Embedding Engine...", log_cb)
-                    self.embed_tokenizer, self.embed_model = get_openvino_model()
+                    new_tok, new_model = get_openvino_model()
+                with self._lock:
+                    self.embed_tokenizer = new_tok
+                    self.embed_model = new_model
 
             cur_sig = self._current_llm_pref_sig()
-            if load_llm and (self.pipe is None or self.llm_config_sig != cur_sig):
+            if load_llm and (cur_pipe is None or cur_llm_sig != cur_sig):
                 try:
-                    self.pipe = None
+                    with self._lock:
+                        self.pipe = None
                     gc.collect()
                     self._log(f"[WarmSession] Loading Stage 3 Local LLM ({cur_sig[0]} / {cur_sig[1]})...", log_cb)
-                    self.pipe = get_llm()
-                    self.llm_config_sig = cur_sig
-                    self.llm_info = {
-                        "backend": getattr(self.pipe, "backend", cur_sig[0]),
-                        "model_key": getattr(self.pipe, "model_key", cur_sig[1]),
-                        "label": getattr(self.pipe, "label", str(cur_sig[1])),
-                        "device": getattr(self.pipe, "device", cur_sig[2]),
-                        "capability_tier": getattr(self.pipe, "capability_tier", "standard"),
+                    new_pipe = get_llm()
+                    new_info = {
+                        "backend": getattr(new_pipe, "backend", cur_sig[0]),
+                        "model_key": getattr(new_pipe, "model_key", cur_sig[1]),
+                        "label": getattr(new_pipe, "label", str(cur_sig[1])),
+                        "device": getattr(new_pipe, "device", cur_sig[2]),
+                        "capability_tier": getattr(new_pipe, "capability_tier", "standard"),
                     }
+                    with self._lock:
+                        self.pipe = new_pipe
+                        self.llm_config_sig = cur_sig
+                        self.llm_info = new_info
                 except Exception as e:
                     self._log(f"⚠️ Could not load Local LLM ({e}); continuing in Fast Vector Mode.", log_cb)
-                    self.pipe = None
-                    self.llm_config_sig = None
-                    self.llm_info = {}
+                    with self._lock:
+                        self.pipe = None
+                        self.llm_config_sig = None
+                        self.llm_info = {}
 
             if self._stage2_sig()[0][0]:
                 try:
@@ -996,15 +1152,15 @@ class WarmDiscoverySession:
                 atomic_write_json(LAST_PL_PATH, payload, indent=2)
 
     def _format_local_track(self, tid):
-        info = self.local_meta[tid]
+        info = (self.local_meta or {}).get(tid) or {}
         af = info.get("audio_features") if is_real_audio_features(info.get("audio_features")) else {}
         sp_id = info.get("spotify_id") if is_valid_spotify_id(info.get("spotify_id")) else (tid if is_valid_spotify_id(tid) else None)
         vid = extract_ytm_video_id(info.get("video_id") or tid)
         prov = get_track_provider({"id": tid, "provider": info.get("provider"), "spotify_id": sp_id, "video_id": vid})
         return {
             "id": tid,
-            "name": info["name"],
-            "artist": info["artists"],
+            "name": str(info.get("name") or "Unknown"),
+            "artist": str(info.get("artists") or "Unknown"),
             "genres": info.get("genres", ""),
             "explicit": info.get("explicit") == "Explicit",
             "provider": prov,
@@ -1054,7 +1210,7 @@ class WarmDiscoverySession:
             fetch_track_metadata_batch,
         )
 
-        with self._lock:
+        with self._gen_lock:
             check_cancelled(cancel_event)
             self._emit_progress(progress_cb, 1, "Planning", 8, "Loading vectors & planning intent")
             self._ensure_vectors_loaded(log_cb=log_cb)
@@ -1143,7 +1299,9 @@ class WarmDiscoverySession:
             self._log(f"      Parsed constraints: {json.dumps(constraints, indent=2)}", log_cb)
 
             disliked_ids, disliked_fps = get_disliked_sets()
-            liked_ids = get_liked_ids()
+            ordered_liked = get_ordered_liked_ids()
+            liked_ids = set(ordered_liked) | set(get_liked_ids())
+            ordered_disliked = get_ordered_disliked_ids()
 
             prompt_vec = embed_texts([seed_text or prompt_clean], self.embed_tokenizer, self.embed_model)[0]
             clap_active = (
@@ -1172,11 +1330,19 @@ class WarmDiscoverySession:
             else:
                 taste_centroid = np.array(self.master_centroid, dtype=float)
 
-            # Gently bias toward user's liked tracks when not targeting a fixed custom/cluster vector
+            # Gently bias toward user's liked tracks (recency-weighted) when not targeting a fixed custom/cluster vector
             if liked_ids and custom_centroid is None and selected_cluster is None:
-                liked_indices = [i for i, tid in enumerate(self.local_ids) if tid in liked_ids]
+                liked_indices = []
+                liked_weights = []
+                for i, tid in enumerate(self.local_ids):
+                    if tid in liked_ids:
+                        info_l = (self.local_meta or {}).get(tid) or {}
+                        raw_rw = info_l.get("recency_weight")
+                        rw_l = 1.0 if raw_rw is None else max(0.03, _safe_float(raw_rw, 1.0))
+                        liked_indices.append(i)
+                        liked_weights.append(rw_l)
                 if liked_indices:
-                    liked_mean = np.mean(self.local_embeddings[liked_indices], axis=0)
+                    liked_mean = np.average(self.local_embeddings[liked_indices], axis=0, weights=liked_weights)
                     taste_centroid = taste_centroid + (0.08 * liked_mean)
 
             tc_norm = float(np.linalg.norm(taste_centroid))
@@ -1228,6 +1394,8 @@ class WarmDiscoverySession:
                 matched = []
                 for i, tid in enumerate(self.local_ids):
                     info = self.local_meta.get(tid, {})
+                    if info.get("excluded_from_taste"):
+                        continue
                     art_str = info.get("artists", "")
                     gen_str = info.get("genres", "")
                     fp = get_track_fingerprint(info.get("name", ""), art_str)
@@ -1280,11 +1448,18 @@ class WarmDiscoverySession:
                         lambda_param=0.65,
                     )
                 else:
+                    local_rws = []
+                    for orig_idx in valid_local_indices:
+                        info_r = self.local_meta.get(self.local_ids[orig_idx]) or {}
+                        raw_rw = info_r.get("recency_weight")
+                        local_rws.append(1.0 if raw_rw is None else max(0.0, _safe_float(raw_rw, 1.0)))
                     top_sub_idx = compute_mmr(
                         target_vec,
                         sub_vecs,
                         top_k=min(n_known_fetch, len(valid_local_indices)),
                         lambda_param=0.65,
+                        recency_weights=local_rws,
+                        recency_blend=0.20,
                     )
                 for sub_i in top_sub_idx:
                     tid = self.local_ids[valid_local_indices[sub_i]]
@@ -1316,45 +1491,25 @@ class WarmDiscoverySession:
                     if not formatted_q or sp is None or spotify_rate_limited.is_set():
                         return items
                     for offset in (0, 10, 20, 30, 40):
-                        if spotify_rate_limited.is_set():
+                        if spotify_rate_limited.is_set() or (cancel_event is not None and cancel_event.is_set()):
                             return items
-                        for attempt in range(3):
-                            if spotify_rate_limited.is_set():
-                                return items
-                            try:
-                                with sp_lock:
-                                    res = sp.search(q=formatted_q, type="track", limit=10, offset=offset)
-                                batch = ((res or {}).get("tracks") or {}).get("items") or []
-                                if not batch:
-                                    return items
-                                for bt in batch:
-                                    if isinstance(bt, dict):
-                                        bt["_provider"] = "spotify"
-                                items.extend(batch)
-                                break
-                            except Exception as exc:
-                                msg = str(exc)
-                                status = getattr(exc, "http_status", None)
-                                headers = getattr(exc, "headers", None) or {}
-                                is_429 = (status == 429) or ("429" in msg)
-                                if is_429:
-                                    raw_ra = headers.get("Retry-After") if hasattr(headers, "get") else None
-                                    try:
-                                        retry_after = float(raw_ra) if raw_ra is not None else 2.0
-                                    except (TypeError, ValueError):
-                                        retry_after = 2.0
-                                    if "QUOTA_EXCEEDED" in msg.upper() or retry_after > 20.0:
-                                        spotify_rate_limited.set()
-                                        self._log(
-                                            f"      ⚠️ Spotify rate/quota limit reached (Retry-After={retry_after:.0f}s); stopping Spotify search and using collected tracks.",
-                                            log_cb,
-                                        )
-                                        return items
-                                    if attempt < 2:
-                                        time.sleep(min(10.0, max(1.0, retry_after)))
-                                        continue
-                                self._log(f"      ⚠️ Search query '{formatted_q}' (offset={offset}) warning: {exc}", log_cb)
-                                return items
+                        batch = _spotify_search_safe(
+                            sp,
+                            formatted_q,
+                            limit=10,
+                            offset=offset,
+                            sp_lock=sp_lock,
+                            rate_limited_event=spotify_rate_limited,
+                            log_cb=lambda m: self._log(m, log_cb),
+                        )
+                        if not batch:
+                            return items
+                        for bt in batch:
+                            if isinstance(bt, dict):
+                                bt["_provider"] = "spotify"
+                        items.extend(batch)
+                        if len(batch) < 10:
+                            break
                     return items
 
                 def fetch_ytm_tracks(q_str):
@@ -1375,31 +1530,44 @@ class WarmDiscoverySession:
                     return items
 
                 def _discover_and_score_wave(active_queries, rec_picks=None, include_radio=False, needed=10):
+                    check_cancelled(cancel_event)
                     raw_tracks = []
                     if active_queries and sp is not None and not spotify_rate_limited.is_set():
                         self._log(f"      ⚡ Querying {len(active_queries)} Spotify search targets...", log_cb)
                         with ThreadPoolExecutor(max_workers=min(3, len(active_queries))) as executor:
                             futures = {executor.submit(fetch_spotify_tracks, q): q for q in active_queries}
                             for future in as_completed(futures):
-                                raw_tracks.extend(future.result())
+                                check_cancelled(cancel_event)
+                                try:
+                                    raw_tracks.extend(future.result())
+                                except Exception:
+                                    pass
 
                     if active_queries and ytm is not None:
                         ytm_qs = active_queries[:3]
                         self._log(f"      ⚡ Querying {len(ytm_qs)} YouTube Music search targets...", log_cb)
                         for q in ytm_qs:
+                            check_cancelled(cancel_event)
                             raw_tracks.extend(fetch_ytm_tracks(q))
 
                         if include_radio and not is_single_artist:
-                            ytm_seeds = []
-                            for tr in local_candidates:
+                            ytm_seed_rows = []
+                            seen_svids = set()
+                            for rank_pos, tr in enumerate(local_candidates):
                                 svid = extract_ytm_video_id(tr.get("video_id") or tr.get("id"))
-                                if svid and svid not in ytm_seeds:
-                                    ytm_seeds.append(svid)
-                                if len(ytm_seeds) >= 3:
-                                    break
+                                if svid and svid not in seen_svids:
+                                    seen_svids.add(svid)
+                                    info_s = (self.local_meta or {}).get(tr.get("id")) or {}
+                                    raw_rw = info_s.get("recency_weight")
+                                    rw_s = 1.0 if raw_rw is None else max(0.0, _safe_float(raw_rw, 1.0))
+                                    rel_rank = 1.0 / (1.0 + 0.12 * rank_pos)
+                                    ytm_seed_rows.append((rel_rank * (1.0 + math.log1p(rw_s)), svid))
+                            ytm_seed_rows.sort(key=lambda x: x[0], reverse=True)
+                            ytm_seeds = [sv for _, sv in ytm_seed_rows[:3]]
                             added_watch = 0
                             seen_raw_ids = {t.get("id") for t in raw_tracks if isinstance(t, dict) and t.get("id")}
                             for seed_vid in ytm_seeds:
+                                check_cancelled(cancel_event)
                                 try:
                                     watch = ytm.get_watch_playlist(videoId=seed_vid, limit=15)
                                     for wtr in (watch or {}).get("tracks") or []:
@@ -1416,15 +1584,27 @@ class WarmDiscoverySession:
                                 self._log(f"      ✨ Added {added_watch} YouTube Music Watch Radio recommendations.", log_cb)
 
                     if include_radio and sp is not None and not is_single_artist:
-                        seed_pool = [
-                            tr.get("id")
-                            for tr in local_candidates
-                            if is_valid_spotify_id(tr.get("id"))
-                        ]
-                        for lid in liked_ids:
-                            if is_valid_spotify_id(lid) and lid not in seed_pool:
+                        check_cancelled(cancel_event)
+                        sp_seed_rows = []
+                        seen_sp_seeds = set()
+                        for rank_pos, tr in enumerate(local_candidates):
+                            sid = tr.get("spotify_id") if is_valid_spotify_id(tr.get("spotify_id")) else (tr.get("id") if is_valid_spotify_id(tr.get("id")) else None)
+                            if sid and sid not in seen_sp_seeds:
+                                seen_sp_seeds.add(sid)
+                                info_s = (self.local_meta or {}).get(tr.get("id")) or {}
+                                raw_rw = info_s.get("recency_weight")
+                                rw_s = 1.0 if raw_rw is None else max(0.0, _safe_float(raw_rw, 1.0))
+                                rel_rank = 1.0 / (1.0 + 0.12 * rank_pos)
+                                sp_seed_rows.append((rel_rank * (1.0 + math.log1p(rw_s)), sid))
+                        sp_seed_rows.sort(key=lambda x: x[0], reverse=True)
+                        seed_pool = [sid for _, sid in sp_seed_rows]
+                        for lid in ordered_liked:
+                            if is_valid_spotify_id(lid) and lid not in seen_sp_seeds:
+                                seen_sp_seeds.add(lid)
                                 seed_pool.append(lid)
-                        neg_pool = [did for did in disliked_ids if is_valid_spotify_id(did)][:5]
+                        neg_pool = [did for did in ordered_disliked if is_valid_spotify_id(did)][:5]
+                        if not neg_pool:
+                            neg_pool = [did for did in sorted(disliked_ids) if is_valid_spotify_id(did)][:5]
                         if seed_pool:
                             min_b = constraints.get("min_bpm")
                             max_b = constraints.get("max_bpm")
@@ -1472,39 +1652,43 @@ class WarmDiscoverySession:
                         added_picks = 0
                         seen_pick_ids = {t.get("id") for t in raw_tracks if isinstance(t, dict) and t.get("id")}
                         for pick in clean_picks:
+                            check_cancelled(cancel_event)
                             p_name = str(pick["name"]).strip()
                             p_art = str(pick["artist"]).strip()
                             p_fp = get_track_fingerprint(p_name, p_art)
                             resolved_sp = False
                             if sp is not None and not spotify_rate_limited.is_set():
-                                try:
-                                    with sp_lock:
-                                        sres = sp.search(q=f"{p_name} {p_art}".strip(), type="track", limit=3)
-                                    items = ((sres or {}).get("tracks") or {}).get("items") or []
-                                    chosen_sp = None
-                                    for cand in items:
-                                        if not isinstance(cand, dict) or not cand.get("id"):
-                                            continue
-                                        c_arts = [a.get("name", "") for a in (cand.get("artists") or []) if isinstance(a, dict)]
-                                        if get_track_fingerprint(cand.get("name", ""), c_arts) == p_fp:
-                                            chosen_sp = cand
-                                            break
-                                        if chosen_sp is None:
-                                            chosen_sp = cand
-                                    if chosen_sp:
-                                        if chosen_sp["id"] not in seen_pick_ids:
-                                            chosen_sp["_provider"] = "spotify"
-                                            chosen_sp["_from_llm_pick"] = True
-                                            seen_pick_ids.add(chosen_sp["id"])
-                                            raw_tracks.append(chosen_sp)
-                                            added_picks += 1
-                                        else:
-                                            for existing in raw_tracks:
-                                                if isinstance(existing, dict) and existing.get("id") == chosen_sp["id"]:
-                                                    existing["_from_llm_pick"] = True
-                                        resolved_sp = True
-                                except Exception:
-                                    pass
+                                items = _spotify_search_safe(
+                                    sp,
+                                    f"{p_name} {p_art}".strip(),
+                                    limit=3,
+                                    offset=0,
+                                    sp_lock=sp_lock,
+                                    rate_limited_event=spotify_rate_limited,
+                                    log_cb=lambda m: self._log(m, log_cb),
+                                )
+                                chosen_sp = None
+                                for cand in items:
+                                    if not isinstance(cand, dict) or not cand.get("id"):
+                                        continue
+                                    c_arts = [a.get("name", "") for a in (cand.get("artists") or []) if isinstance(a, dict)]
+                                    if get_track_fingerprint(cand.get("name", ""), c_arts) == p_fp:
+                                        chosen_sp = cand
+                                        break
+                                    if chosen_sp is None and _title_artist_match(cand.get("name", ""), c_arts, p_name, p_art):
+                                        chosen_sp = cand
+                                if chosen_sp:
+                                    if chosen_sp["id"] not in seen_pick_ids:
+                                        chosen_sp["_provider"] = "spotify"
+                                        chosen_sp["_from_llm_pick"] = True
+                                        seen_pick_ids.add(chosen_sp["id"])
+                                        raw_tracks.append(chosen_sp)
+                                        added_picks += 1
+                                    else:
+                                        for existing in raw_tracks:
+                                            if isinstance(existing, dict) and existing.get("id") == chosen_sp["id"]:
+                                                existing["_from_llm_pick"] = True
+                                    resolved_sp = True
                             if ytm is not None and (not resolved_sp or eff_provider in ("ytmusic", "unified")):
                                 try:
                                     hit = ytmusic_client.search_ytm_track(ytm, p_name, p_art)
@@ -1527,7 +1711,7 @@ class WarmDiscoverySession:
                     if not raw_tracks:
                         return []
 
-                    # Deduplicate cross-provider hits in unified mode by (title, primary_artist)
+                    # Deduplicate cross-provider hits in unified mode by (title, primary_artist) while OR-merging source tags
                     deduped_raw = []
                     fp_to_idx = {}
                     for t in raw_tracks:
@@ -1537,13 +1721,35 @@ class WarmDiscoverySession:
                         fp = get_track_fingerprint(t["name"], arts)
                         if fp in fp_to_idx:
                             prev = deduped_raw[fp_to_idx[fp]]
+                            merged_llm = bool(prev.get("_from_llm_pick") or t.get("_from_llm_pick"))
+                            merged_rb = bool(prev.get("_from_reccobeats_rec") or t.get("_from_reccobeats_rec"))
+                            merged_ytm = bool(prev.get("_from_ytm_radio") or t.get("_from_ytm_radio"))
                             if is_valid_spotify_id(t.get("id")) and is_valid_ytm_id(prev.get("id")):
                                 t["video_id"] = prev.get("video_id") or extract_ytm_video_id(prev.get("id"))
                                 t["_provider"] = "both"
+                                if merged_llm:
+                                    t["_from_llm_pick"] = True
+                                if merged_rb:
+                                    t["_from_reccobeats_rec"] = True
+                                if merged_ytm:
+                                    t["_from_ytm_radio"] = True
                                 deduped_raw[fp_to_idx[fp]] = t
                             elif is_valid_ytm_id(t.get("id")) and is_valid_spotify_id(prev.get("id")):
                                 prev["video_id"] = t.get("video_id") or extract_ytm_video_id(t.get("id"))
                                 prev["_provider"] = "both"
+                                if merged_llm:
+                                    prev["_from_llm_pick"] = True
+                                if merged_rb:
+                                    prev["_from_reccobeats_rec"] = True
+                                if merged_ytm:
+                                    prev["_from_ytm_radio"] = True
+                            else:
+                                if merged_llm:
+                                    prev["_from_llm_pick"] = True
+                                if merged_rb:
+                                    prev["_from_reccobeats_rec"] = True
+                                if merged_ytm:
+                                    prev["_from_ytm_radio"] = True
                         else:
                             fp_to_idx[fp] = len(deduped_raw)
                             deduped_raw.append(t)
@@ -1798,7 +2004,7 @@ class WarmDiscoverySession:
                     active_queries = [q for q in queries if q and q.lower() not in past_low]
                     past_queries.extend(active_queries)
                     if not active_queries and agent_loops > 1:
-                        continue
+                        break
 
                     _discover_and_score_wave(
                         active_queries,
@@ -1824,6 +2030,7 @@ class WarmDiscoverySession:
                         taste_weight=eff_taste_weight,
                         constraints=constraints,
                         log_cb=lambda msg: self._log(msg, log_cb),
+                        cancel_event=cancel_event,
                     )
 
                 critic_budget = resolve_critic_budget(active_pipe, fast=fast, override_depth=critic_depth)
@@ -1837,6 +2044,8 @@ class WarmDiscoverySession:
                             target_local_count,
                             target_size,
                         )
+                        if not pool_summary.get("needs_recovery"):
+                            break
                         self._emit_progress(
                             progress_cb,
                             4,
@@ -1855,8 +2064,24 @@ class WarmDiscoverySession:
                         critic_passes += 1
                         if critic_res.get("sufficient", True):
                             break
-                        c_queries = [q for q in (critic_res.get("new_queries") or []) if q.lower() not in {pq.lower() for pq in past_queries}]
-                        c_seeds = critic_res.get("seed_tracks") or []
+                        past_low_c = {pq.lower() for pq in past_queries}
+                        c_queries = [
+                            q
+                            for q in (critic_res.get("new_queries") or [])
+                            if q
+                            and q.lower() not in past_low_c
+                            and not _query_matches_exclusions(q, eff_avoid_artists, eff_avoid_genres)
+                        ]
+                        c_seeds = [
+                            s
+                            for s in (critic_res.get("seed_tracks") or [])
+                            if isinstance(s, dict)
+                            and s.get("name")
+                            and s.get("artist")
+                            and not matches_avoided_artist(s.get("artist", ""), eff_avoid_artists)
+                        ]
+                        if not c_queries and not c_seeds:
+                            break
                         past_queries.extend(c_queries)
                         self._log(
                             f"      🔁 Agentic Critic pass {c_iter}/{critic_budget}: {critic_res.get('critique') or 'expanding candidate pool'}",
@@ -1880,24 +2105,34 @@ class WarmDiscoverySession:
                                 taste_weight=eff_taste_weight,
                                 constraints=constraints,
                                 log_cb=lambda msg: self._log(msg, log_cb),
+                                cancel_event=cancel_event,
                             )
                             by_id = {t.get("id"): t for t in verified_extra if t.get("id")}
                             discovered_tracks = [by_id.get(t.get("id"), t) for t in discovered_tracks]
+                            discovered_tracks.sort(
+                                key=lambda t: (
+                                    1 if t.get("audio_verified") else 0,
+                                    _safe_float(t.get("prompt_match"), -1.0),
+                                ),
+                                reverse=True,
+                            )
                             if isinstance(verify_stats, dict) and isinstance(extra_stats, dict):
-                                verify_stats["verified_count"] = int(verify_stats.get("verified_count", 0)) + int(
-                                    extra_stats.get("verified_count", 0)
-                                )
+                                for stat_k in ("checked", "audio_verified", "cache_hits", "dsp_enriched", "genres_enriched"):
+                                    verify_stats[stat_k] = int(verify_stats.get(stat_k, 0)) + int(extra_stats.get(stat_k, 0))
+                            elif verify_stats is None and isinstance(extra_stats, dict):
+                                verify_stats = dict(extra_stats)
                         elif not extra_added:
                             break
 
             check_cancelled(cancel_event)
             self._emit_progress(progress_cb, 5, "Curating Mix", 88, "Balancing tracks & writing curator notes")
+            shortlist_cap = max(45, min(100, target_size + 15))
             shortlist, overflow_pool = build_stratified_curator_shortlist(
                 local_candidates,
                 discovered_tracks,
                 target_size=target_size,
                 target_local_count=target_local_count,
-                max_candidates=45,
+                max_candidates=shortlist_cap,
             )
             full_candidate_pool = shortlist + overflow_pool
             if not full_candidate_pool:
@@ -1949,8 +2184,7 @@ class WarmDiscoverySession:
             eff_flow = flow_mode or "mmr"
             curated_playlist = sequence_playlist_tracks(curated_playlist, flow_mode=eff_flow)
 
-            self.chat_session.reset()
-            self.last_candidates = list(full_candidate_pool)
+            check_cancelled(cancel_event)
             pl_name = vibe_res.get("playlist_name") or constraints.get("playlist_name") or f"AI: {prompt_clean[:30]}"
             pl_desc = (
                 vibe_res.get("playlist_description")
@@ -1976,8 +2210,11 @@ class WarmDiscoverySession:
                 "locked_keys": [],
                 "tracks": curated_playlist,
             }
-            self._save_payload(playlist_payload, update_archive=save_to_archive)
-            self.last_playlist = playlist_payload
+            with self._lock:
+                self.chat_session.reset()
+                self.last_candidates = list(full_candidate_pool)
+                self._save_payload(playlist_payload, update_archive=save_to_archive)
+                self.last_playlist = playlist_payload
             self._emit_progress(progress_cb, 5, "Curating Mix", 100, "Playlist ready")
 
             return {
@@ -2000,10 +2237,14 @@ class WarmDiscoverySession:
             if idx < 0 or idx >= len(tracks):
                 raise IndexError("Track index out of range.")
 
+            self.chat_session.load_from_payload(payload)
             dropped = tracks[idx]
-            remaining_ids = {t.get("id") for i, t in enumerate(tracks) if i != idx}
+            if self.chat_session.is_locked(dropped):
+                raise ValueError("Cannot swap a locked track. Unlock it first.")
+            remaining_ids = {t.get("id") for i, t in enumerate(tracks) if i != idx and t.get("id") is not None}
             remaining_fps = {get_track_fingerprint(t.get("name", ""), t.get("artist", "")) for i, t in enumerate(tracks) if i != idx}
-            remaining_ids.add(dropped.get("id"))
+            if dropped.get("id") is not None:
+                remaining_ids.add(dropped.get("id"))
             remaining_fps.add(get_track_fingerprint(dropped.get("name", ""), dropped.get("artist", "")))
 
             artist_counts = {}
@@ -2025,9 +2266,9 @@ class WarmDiscoverySession:
                     cid = cand.get("id")
                     cfp = get_track_fingerprint(cand.get("name", ""), cand.get("artist", ""))
                     pa = str(cand.get("artist") or "").split(",")[0].strip().lower()
-                    if cid in remaining_ids or cfp in remaining_fps:
+                    if (cid is not None and cid in remaining_ids) or cfp in remaining_fps:
                         continue
-                    if cid in disliked_ids or cfp in disliked_fps:
+                    if (cid is not None and cid in disliked_ids) or cfp in disliked_fps:
                         continue
                     if matches_avoided_artist(cand.get("artist", ""), eff_avoid_art):
                         continue
@@ -2036,6 +2277,7 @@ class WarmDiscoverySession:
                     if enforce_cap and artist_counts.get(pa, 0) >= max_per_artist:
                         continue
                     replacement = dict(cand)
+                    replacement["locked"] = False
                     break
                 if replacement is not None:
                     break
@@ -2048,7 +2290,9 @@ class WarmDiscoverySession:
             if flow_mode:
                 tracks = sequence_playlist_tracks(tracks, flow_mode=eff_flow)
                 payload["flow_mode"] = eff_flow
+            self.chat_session.prune_locks(tracks)
             payload["tracks"] = tracks
+            payload.update(self.chat_session.serialize())
 
             self._save_payload(payload, update_archive=True)
             self.last_playlist = payload
@@ -2077,14 +2321,29 @@ class WarmDiscoverySession:
             raise FileNotFoundError("No previously generated playlist found.")
         return data
 
-    def export_playlist(self, playlist_id=None, public=False, target_playlist_id=None):
+    def activate_archived_playlist(self, playlist_id):
+        """Promote an archived playlist to be the active Studio playlist and sync DJ chat/locks."""
         with self._lock:
+            data = load_archived_playlist(playlist_id)
+            if not isinstance(data, dict) or not data.get("tracks"):
+                raise FileNotFoundError(f"Archived playlist '{playlist_id}' not found.")
+            payload = dict(data)
+            self.chat_session.load_from_payload(payload)
+            self.chat_session.prune_locks(payload.get("tracks") or [])
+            payload.update(self.chat_session.serialize())
+            self.last_candidates = []
+            self.last_playlist = payload
+            atomic_write_json(LAST_PL_PATH, payload, indent=2)
+            return payload
+
+    def export_playlist(self, playlist_id=None, public=False, target_playlist_id=None):
+        with self._gen_lock:
             data = self._resolve_playlist_payload(playlist_id=playlist_id)
             sp = self._ensure_spotify()
             return export_to_spotify(data, sp=sp, public=public, target_playlist_id=target_playlist_id)
 
     def export_ytmusic_playlist(self, playlist_id=None, privacy="PRIVATE", target_playlist_id=None):
-        with self._lock:
+        with self._gen_lock:
             data = self._resolve_playlist_payload(playlist_id=playlist_id)
             ytm = self._ensure_ytmusic()
             return export_to_ytmusic(data, ytm=ytm, privacy=privacy, target_playlist_id=target_playlist_id)
@@ -2100,7 +2359,7 @@ class WarmDiscoverySession:
         target = str(target_provider or "").strip().lower()
         if target not in ("spotify", "ytmusic"):
             raise ValueError("target_provider must be 'spotify' or 'ytmusic'.")
-        with self._lock:
+        with self._gen_lock:
             data = self._resolve_playlist_payload(playlist_id=playlist_id)
             tracks = data.get("tracks") or []
             if not tracks:
@@ -2160,8 +2419,7 @@ class WarmDiscoverySession:
                         "total_tracks": resolved["total_tracks"],
                     }
                 except Exception as exc:
-                    err_str = str(exc)
-                    if attempt == 0 and ("403" in err_str or "Forbidden" in err_str):
+                    if attempt == 0 and _is_insufficient_scope_403(exc):
                         if os.path.exists(cache_file):
                             try:
                                 os.remove(cache_file)
@@ -2215,7 +2473,7 @@ class WarmDiscoverySession:
         """Read currently playing Spotify track and generate a continuation mix anchored to its vibe."""
         from reccobeats_client import fetch_audio_features_batch
 
-        with self._lock:
+        with self._gen_lock:
             sp = self._ensure_spotify(log_cb=log_cb)
             cur = get_currently_playing_track(sp)
             if not cur:
@@ -2242,41 +2500,43 @@ class WarmDiscoverySession:
             return res
 
     def _resolve_bridge_endpoint(self, query_or_id):
-        import numpy as np
-
         raw = str(query_or_id or "").strip()
         if not raw:
             raise ValueError("Both Start and End track/vibe inputs are required for Vibe Bridge.")
 
-        if raw in self.local_meta:
+        if raw in self.local_meta and raw in self.local_ids:
             idx = self.local_ids.index(raw)
             info = self.local_meta[raw]
             af = info.get("audio_features") if is_real_audio_features(info.get("audio_features")) else {}
+            name_s = str(info.get("name") or "Unknown")
+            art_s = str(info.get("artists") or "Unknown").split(",")[0].strip()
             return (
                 self.local_embeddings[idx],
-                float(af.get("energy", 0.5)),
-                float(af.get("bpm", 120.0)),
-                f"{info['name']} ({info['artists'].split(',')[0].strip()})",
+                _safe_float(af.get("energy"), 0.5),
+                _safe_float(af.get("bpm"), 120.0),
+                f"{name_s} ({art_s})",
                 raw,
             )
 
         q_low = raw.lower()
         best_match = None
         for idx, tid in enumerate(self.local_ids):
-            info = self.local_meta[tid]
+            info = self.local_meta.get(tid) or {}
             full = f"{info.get('name', '')} - {info.get('artists', '')}".lower()
-            if q_low == info.get("name", "").lower() or q_low in full:
+            if q_low == str(info.get("name") or "").lower() or q_low in full:
                 best_match = (idx, tid, info)
                 break
 
         if best_match is not None:
             idx, tid, info = best_match
             af = info.get("audio_features") if is_real_audio_features(info.get("audio_features")) else {}
+            name_s = str(info.get("name") or "Unknown")
+            art_s = str(info.get("artists") or "Unknown").split(",")[0].strip()
             return (
                 self.local_embeddings[idx],
-                float(af.get("energy", 0.5)),
-                float(af.get("bpm", 120.0)),
-                f"{info['name']} ({info['artists'].split(',')[0].strip()})",
+                _safe_float(af.get("energy"), 0.5),
+                _safe_float(af.get("bpm"), 120.0),
+                f"{name_s} ({art_s})",
                 tid,
             )
 
@@ -2284,11 +2544,11 @@ class WarmDiscoverySession:
         return vec, 0.5, 120.0, raw[:35], None
 
     def generate_vibe_bridge(self, start_query, end_query, steps=20, clean_only=False, log_cb=None):
-        """Interpolate smoothly across 384-D vector space and BPM/energy from Start to End."""
+        """Interpolate smoothly across vector space and BPM/energy from Start to End."""
         import numpy as np
         from sklearn.metrics.pairwise import cosine_similarity
 
-        with self._lock:
+        with self._gen_lock:
             self._ensure_vectors_loaded(log_cb=log_cb)
             self.warm_up(load_llm=False, log_cb=log_cb)
 
@@ -2297,12 +2557,14 @@ class WarmDiscoverySession:
             v_end, e_end, b_end, lbl_end, end_tid = self._resolve_bridge_endpoint(end_query)
 
             disliked_ids, disliked_fps = get_disliked_sets()
-            avoid_art = self.session_avoid_artists
-            avoid_gen = self.session_avoid_genres
+            avoid_art = list(self.session_avoid_artists)
+            avoid_gen = list(self.session_avoid_genres)
 
             eligible_indices = []
             for idx, tid in enumerate(self.local_ids):
                 info = self.local_meta.get(tid, {})
+                if info.get("excluded_from_taste"):
+                    continue
                 fp = get_track_fingerprint(info.get("name", ""), info.get("artists", ""))
                 if tid in disliked_ids or fp in disliked_fps:
                     continue
@@ -2326,6 +2588,7 @@ class WarmDiscoverySession:
 
             def _claim_tid(tid):
                 tr = self._format_local_track(tid)
+                tr["locked"] = False
                 pa = tr["artist"].split(",")[0].strip().lower()
                 used_ids.add(tid)
                 used_fps.add(get_track_fingerprint(tr["name"], tr["artist"]))
@@ -2362,8 +2625,10 @@ class WarmDiscoverySession:
                         continue
 
                     af = info.get("audio_features") if is_real_audio_features(info.get("audio_features")) else {}
-                    e_diff = abs(float(af.get("energy", target_e)) - target_e) if "energy" in af else 0.0
-                    b_diff = abs(float(af.get("bpm", target_b)) - target_b) if "bpm" in af else 0.0
+                    raw_e = af.get("energy")
+                    raw_b = af.get("bpm")
+                    e_diff = abs(_safe_float(raw_e, target_e) - target_e) if raw_e is not None else 0.0
+                    b_diff = abs(_safe_float(raw_b, target_b) - target_b) if raw_b is not None else 0.0
                     score = float(sims[pos]) - (0.15 * e_diff) - (0.002 * b_diff)
                     if score > best_score:
                         best_score = score
@@ -2384,114 +2649,37 @@ class WarmDiscoverySession:
                 "flow_mode": "vibe_bridge",
                 "avoid_artists": list(avoid_art),
                 "avoid_genres": list(avoid_gen),
+                "chat_history": [],
+                "locked_ids": [],
+                "locked_keys": [],
                 "tracks": final_tracks,
             }
-            self._save_payload(payload, update_archive=True)
-            self.last_playlist = payload
+            with self._lock:
+                self.chat_session.reset()
+                self.last_candidates = []
+                self._save_payload(payload, update_archive=True)
+                self.last_playlist = payload
             return {"playlist": payload}
 
+    def _candidate_passes_refill(self, cand, used_ids, used_fps, disliked_ids, disliked_fps, eff_avoid_art, eff_avoid_gen):
+        if not isinstance(cand, dict):
+            return False
+        cid = cand.get("id")
+        cfp = get_track_fingerprint(cand.get("name", ""), cand.get("artist", ""))
+        if (cid is not None and cid in used_ids) or cfp in used_fps:
+            return False
+        if (cid is not None and cid in disliked_ids) or cfp in disliked_fps:
+            return False
+        if matches_avoided_artist(cand.get("artist", ""), eff_avoid_art):
+            return False
+        if matches_avoided_genre(cand.get("genres", ""), eff_avoid_gen):
+            return False
+        return True
+
     def refine_playlist(self, instruction, fast=False, log_cb=None):
-        """Apply conversational refinement edits to the active playlist."""
-        with self._lock:
-            payload = self.last_playlist or load_json_safe(LAST_PL_PATH)
-            if not isinstance(payload, dict) or not payload.get("tracks"):
-                raise ValueError("No active playlist loaded to refine.")
-
-            tracks = list(payload["tracks"])
-            active_pipe = None if fast else self.pipe
-            plan = parse_refinement_instruction(active_pipe, instruction, tracks)
-
-            drop_set = set(plan.get("drop_indices") or [])
-            rem_artists = normalize_avoid_list(plan.get("remove_artists") or [])
-            cond = plan.get("filter_condition")
-
-            kept = []
-            dropped_ids = set()
-            dropped_fps = set()
-            for idx, tr in enumerate(tracks):
-                remove = idx in drop_set
-                if not remove and rem_artists and matches_avoided_artist(tr.get("artist", ""), rem_artists):
-                    remove = True
-                if not remove and cond:
-                    bpm = tr.get("bpm")
-                    eng = tr.get("energy")
-                    if cond == "drop_slow" and isinstance(bpm, (int, float)) and bpm < 105:
-                        remove = True
-                    elif cond == "drop_fast" and isinstance(bpm, (int, float)) and bpm > 135:
-                        remove = True
-                    elif cond == "drop_low_energy" and isinstance(eng, (int, float)) and eng < 0.45:
-                        remove = True
-                    elif cond == "drop_high_energy" and isinstance(eng, (int, float)) and eng > 0.75:
-                        remove = True
-                    elif cond == "drop_explicit" and tr.get("explicit"):
-                        remove = True
-
-                if remove:
-                    dropped_ids.add(tr.get("id"))
-                    dropped_fps.add(get_track_fingerprint(tr.get("name", ""), tr.get("artist", "")))
-                else:
-                    kept.append(tr)
-
-            orig_size = len(tracks)
-            if plan.get("target_size") is not None:
-                desired_size = max(1, min(100, int(plan["target_size"])))
-            else:
-                desired_size = max(1, min(100, orig_size + int(plan.get("delta_tracks") or 0)))
-
-            if len(kept) > desired_size:
-                kept = kept[:desired_size]
-            elif len(kept) < desired_size:
-                needed = desired_size - len(kept)
-                used_ids = {t.get("id") for t in kept} | dropped_ids
-                used_fps = {get_track_fingerprint(t.get("name", ""), t.get("artist", "")) for t in kept} | dropped_fps
-                disliked_ids, disliked_fps = get_disliked_sets()
-                eff_avoid_art = normalize_avoid_list((payload.get("avoid_artists") or []) + rem_artists + self.session_avoid_artists)
-                eff_avoid_gen = normalize_avoid_list((payload.get("avoid_genres") or []) + self.session_avoid_genres)
-
-                direction = plan.get("direction_prompt")
-                pool = []
-                if not direction and self.last_candidates:
-                    pool = list(self.last_candidates)
-                elif self._stage2_sig()[0][0]:
-                    import numpy as np
-
-                    self._ensure_vectors_loaded(log_cb=log_cb)
-                    self.warm_up(load_llm=False, log_cb=log_cb)
-                    dir_query = direction or payload.get("prompt") or "popular favorites"
-                    q_vec = embed_texts([dir_query], self.embed_tokenizer, self.embed_model)[0]
-                    blended = (0.75 * q_vec) + (0.25 * self.master_centroid)
-                    nrm = float(np.linalg.norm(blended))
-                    t_vec = (blended / nrm) if nrm > 0 else q_vec
-                    mmr_idx = compute_mmr(t_vec, self.local_embeddings, top_k=min(needed + 30, len(self.local_ids)))
-                    pool = [self._format_local_track(self.local_ids[i]) for i in mmr_idx]
-                elif self.last_candidates:
-                    pool = list(self.last_candidates)
-
-                for cand in pool:
-                    if len(kept) >= desired_size:
-                        break
-                    cid = cand.get("id")
-                    cfp = get_track_fingerprint(cand.get("name", ""), cand.get("artist", ""))
-                    if cid in used_ids or cfp in used_fps or cid in disliked_ids or cfp in disliked_fps:
-                        continue
-                    if matches_avoided_artist(cand.get("artist", ""), eff_avoid_art):
-                        continue
-                    if matches_avoided_genre(cand.get("genres", ""), eff_avoid_gen):
-                        continue
-                    used_ids.add(cid)
-                    used_fps.add(cfp)
-                    kept.append(dict(cand))
-
-            if plan.get("flow_mode"):
-                kept = sequence_playlist_tracks(kept, flow_mode=plan["flow_mode"])
-                payload["flow_mode"] = plan["flow_mode"]
-
-            payload["tracks"] = kept
-            if rem_artists:
-                payload["avoid_artists"] = normalize_avoid_list((payload.get("avoid_artists") or []) + rem_artists)
-            self._save_payload(payload, update_archive=True)
-            self.last_playlist = payload
-            return {"playlist": payload, "plan": plan}
+        """Apply conversational refinement edits to the active playlist (delegates to lock-aware chat_refine)."""
+        res = self.chat_refine(instruction, fast=fast, log_cb=log_cb)
+        return {"playlist": res["playlist"], "plan": res["plan"]}
 
     def toggle_track_lock(self, track_id, locked=None):
         """Toggle or set lock protection on a track in the active playlist."""
@@ -2526,15 +2714,19 @@ class WarmDiscoverySession:
 
     def chat_refine(self, message, fast=False, verify_audio=None, progress_cb=None, log_cb=None):
         """Stateful multi-turn DJ chat refinement preserving locked tracks and supporting remote refills."""
-        with self._lock:
-            payload = self.last_playlist or load_json_safe(LAST_PL_PATH)
-            if not isinstance(payload, dict) or not payload.get("tracks"):
-                raise ValueError("No active playlist loaded to refine.")
+        with self._gen_lock:
+            with self._lock:
+                payload = dict(self.last_playlist) if isinstance(self.last_playlist, dict) else load_json_safe(LAST_PL_PATH)
+                if not isinstance(payload, dict) or not payload.get("tracks"):
+                    raise ValueError("No active playlist loaded to refine.")
+                self.chat_session.load_from_payload(payload)
+                tracks = [dict(t) if isinstance(t, dict) else t for t in payload["tracks"]]
+                active_pipe = None if fast else self.pipe
 
-            self.chat_session.load_from_payload(payload)
-            tracks = list(payload["tracks"])
-            active_pipe = None if fast else self.pipe
-            taste_ctx = self._build_taste_context(provider=payload.get("provider") or "spotify")
+            eff_provider = str(payload.get("provider") or get_effective_preferences().get("active_provider", "spotify")).strip().lower()
+            if eff_provider not in ("spotify", "ytmusic", "unified"):
+                eff_provider = "spotify"
+            taste_ctx = self._build_taste_context(provider=eff_provider)
             reply, plan = self.chat_session.plan_chat_turn(active_pipe, message, tracks, taste_context=taste_ctx)
 
             drop_set = set(plan.get("drop_indices") or [])
@@ -2557,18 +2749,19 @@ class WarmDiscoverySession:
                 if not remove and cond:
                     bpm = tr.get("bpm")
                     eng = tr.get("energy")
-                    if cond == "drop_slow" and isinstance(bpm, (int, float)) and bpm < 105:
+                    if cond == "drop_slow" and isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and bpm < 105:
                         remove = True
-                    elif cond == "drop_fast" and isinstance(bpm, (int, float)) and bpm > 135:
+                    elif cond == "drop_fast" and isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and bpm > 135:
                         remove = True
-                    elif cond == "drop_low_energy" and isinstance(eng, (int, float)) and eng < 0.45:
+                    elif cond == "drop_low_energy" and isinstance(eng, (int, float)) and not isinstance(eng, bool) and eng < 0.45:
                         remove = True
-                    elif cond == "drop_high_energy" and isinstance(eng, (int, float)) and eng > 0.75:
+                    elif cond == "drop_high_energy" and isinstance(eng, (int, float)) and not isinstance(eng, bool) and eng > 0.75:
                         remove = True
                     elif cond == "drop_explicit" and tr.get("explicit"):
                         remove = True
                 if remove:
-                    dropped_ids.add(tr.get("id"))
+                    if tr.get("id") is not None:
+                        dropped_ids.add(tr.get("id"))
                     dropped_fps.add(get_track_fingerprint(tr.get("name", ""), tr.get("artist", "")))
                 else:
                     kept.append(tr)
@@ -2579,22 +2772,31 @@ class WarmDiscoverySession:
             else:
                 desired_size = max(1, min(100, orig_size + int(plan.get("delta_tracks") or 0)))
 
-            # Never drop locked tracks when trimming down
+            # Never drop locked tracks when trimming down, and preserve original playlist order
             if len(kept) > desired_size:
-                locked_only = [t for t in kept if self.chat_session.is_locked(t)]
-                unlocked_only = [t for t in kept if not self.chat_session.is_locked(t)]
-                room = max(0, desired_size - len(locked_only))
-                kept = locked_only + unlocked_only[:room]
+                n_locked = sum(1 for t in kept if self.chat_session.is_locked(t))
+                unlocked_budget = max(0, desired_size - n_locked)
+                trimmed = []
+                unlocked_taken = 0
+                for t in kept:
+                    if self.chat_session.is_locked(t):
+                        trimmed.append(t)
+                    elif unlocked_taken < unlocked_budget:
+                        trimmed.append(t)
+                        unlocked_taken += 1
+                kept = trimmed
             elif len(kept) < desired_size or plan.get("discover_queries"):
                 needed = max(desired_size - len(kept), 0)
-                used_ids = {t.get("id") for t in kept} | dropped_ids
-                used_fps = {get_track_fingerprint(t.get("name", ""), t.get("artist", "")) for t in kept} | dropped_fps
+                used_ids = {t.get("id") for t in kept if isinstance(t, dict) and t.get("id") is not None} | dropped_ids
+                used_fps = {get_track_fingerprint(t.get("name", ""), t.get("artist", "")) for t in kept if isinstance(t, dict)} | dropped_fps
                 disliked_ids, disliked_fps = get_disliked_sets()
                 eff_avoid_art = normalize_avoid_list((payload.get("avoid_artists") or []) + rem_artists + self.session_avoid_artists)
                 eff_avoid_gen = normalize_avoid_list((payload.get("avoid_genres") or []) + self.session_avoid_genres)
 
                 direction = plan.get("direction_prompt")
                 pool = []
+                remote_pool = []
+                q_vec = None
                 if not direction and not plan.get("discover_queries") and self.last_candidates:
                     pool = list(self.last_candidates)
                 else:
@@ -2611,36 +2813,35 @@ class WarmDiscoverySession:
                         mmr_idx = compute_mmr(t_vec, self.local_embeddings, top_k=min(needed + 25, len(self.local_ids)))
                         pool.extend(self._format_local_track(self.local_ids[i]) for i in mmr_idx)
 
-                    # Optional best-effort remote discovery refill when asked for fresh / specific direction
+                    # Optional best-effort remote discovery refill honoring payload provider
                     disc_qs = list(plan.get("discover_queries") or [])
                     if not disc_qs and direction:
                         disc_qs = [direction]
-                    if disc_qs and (self.sp is not None or self.ytm is not None):
+                    use_sp = eff_provider in ("spotify", "unified") and self.sp is not None
+                    use_ytm = eff_provider in ("ytmusic", "unified") and self.ytm is not None
+                    if disc_qs and (use_sp or use_ytm):
                         for dq in disc_qs[:2]:
-                            if self.sp is not None:
-                                try:
-                                    sres = self.sp.search(q=format_spotify_query(dq), type="track", limit=8)
-                                    for rt in ((sres or {}).get("tracks") or {}).get("items") or []:
-                                        if not isinstance(rt, dict) or not rt.get("id"):
-                                            continue
-                                        arts = ", ".join(a.get("name", "") for a in (rt.get("artists") or []) if isinstance(a, dict))
-                                        sp_id = rt["id"] if is_valid_spotify_id(rt["id"]) else None
-                                        pool.append(
-                                            {
-                                                "id": rt["id"],
-                                                "name": rt.get("name", "Unknown"),
-                                                "artist": arts or "Unknown",
-                                                "genres": "",
-                                                "explicit": bool(rt.get("explicit")),
-                                                "provider": "spotify",
-                                                "spotify_id": sp_id,
-                                                "source": "AI Chat Discovery",
-                                                "spotify_url": f"https://open.spotify.com/track/{sp_id}" if sp_id else None,
-                                            }
-                                        )
-                                except Exception:
-                                    pass
-                            if self.ytm is not None:
+                            if use_sp:
+                                items = _spotify_search_safe(self.sp, format_spotify_query(dq), limit=8, offset=0)
+                                for rt in items:
+                                    if not isinstance(rt, dict) or not rt.get("id"):
+                                        continue
+                                    arts = ", ".join(a.get("name", "") for a in (rt.get("artists") or []) if isinstance(a, dict))
+                                    sp_id = rt["id"] if is_valid_spotify_id(rt["id"]) else None
+                                    remote_pool.append(
+                                        {
+                                            "id": rt["id"],
+                                            "name": rt.get("name", "Unknown"),
+                                            "artist": arts or "Unknown",
+                                            "genres": "",
+                                            "explicit": bool(rt.get("explicit")),
+                                            "provider": "spotify",
+                                            "spotify_id": sp_id,
+                                            "source": "AI Chat Discovery",
+                                            "spotify_url": f"https://open.spotify.com/track/{sp_id}" if sp_id else None,
+                                        }
+                                    )
+                            if use_ytm:
                                 try:
                                     yres = self.ytm.search(format_ytm_query(dq), filter="songs", limit=8)
                                     for raw_yt in yres or []:
@@ -2648,7 +2849,7 @@ class WarmDiscoverySession:
                                         if norm:
                                             arts = ", ".join(a.get("name", "") for a in (norm.get("artists") or []) if isinstance(a, dict))
                                             vid = norm.get("video_id") or extract_ytm_video_id(norm.get("id"))
-                                            pool.append(
+                                            remote_pool.append(
                                                 {
                                                     "id": norm["id"],
                                                     "name": norm.get("name", "Unknown"),
@@ -2662,34 +2863,61 @@ class WarmDiscoverySession:
                                             )
                                 except Exception:
                                     pass
+                    eff_verify = (not fast) if verify_audio is None else bool(verify_audio)
+                    if (
+                        remote_pool
+                        and eff_verify
+                        and is_real_clap_model(self.embed_model)
+                        and q_vec is not None
+                        and self.master_centroid is not None
+                    ):
+                        remote_pool, _ = verify_and_rerank_discovery_candidates(
+                            remote_pool,
+                            q_vec,
+                            self.master_centroid,
+                            self.embed_tokenizer,
+                            self.embed_model,
+                            stage2_dir=STAGE2_DIR,
+                            max_verify=min(12, len(remote_pool)),
+                            log_cb=lambda msg: self._log(msg, log_cb),
+                        )
+                    pool = remote_pool + pool
                     if self.last_candidates:
                         pool.extend(self.last_candidates)
 
-                if needed == 0 and plan.get("discover_queries"):
-                    # Replace last non-locked track(s) if size unchanged but user asked to swap/discover
+                eligible_refills = [
+                    cand
+                    for cand in pool
+                    if self._candidate_passes_refill(
+                        cand, used_ids, used_fps, disliked_ids, disliked_fps, eff_avoid_art, eff_avoid_gen
+                    )
+                ]
+
+                if needed == 0 and plan.get("discover_queries") and eligible_refills:
+                    # Only pop an unlocked track if at least one valid replacement candidate exists
                     unlocked_indices = [i for i, t in enumerate(kept) if not self.chat_session.is_locked(t)]
                     if unlocked_indices:
                         drop_i = unlocked_indices[-1]
                         dropped = kept.pop(drop_i)
-                        used_ids.add(dropped.get("id"))
+                        if dropped.get("id") is not None:
+                            used_ids.add(dropped.get("id"))
                         used_fps.add(get_track_fingerprint(dropped.get("name", ""), dropped.get("artist", "")))
                         desired_size = max(desired_size, len(kept) + 1)
 
-                for cand in pool:
+                for cand in eligible_refills:
                     if len(kept) >= desired_size:
                         break
+                    if not self._candidate_passes_refill(
+                        cand, used_ids, used_fps, disliked_ids, disliked_fps, eff_avoid_art, eff_avoid_gen
+                    ):
+                        continue
                     cid = cand.get("id")
                     cfp = get_track_fingerprint(cand.get("name", ""), cand.get("artist", ""))
-                    if cid in used_ids or cfp in used_fps or cid in disliked_ids or cfp in disliked_fps:
-                        continue
-                    if matches_avoided_artist(cand.get("artist", ""), eff_avoid_art):
-                        continue
-                    if matches_avoided_genre(cand.get("genres", ""), eff_avoid_gen):
-                        continue
                     item = dict(cand)
                     item["locked"] = False
                     item.setdefault("reason", f"Added via chat: {message[:70]}")
-                    used_ids.add(cid)
+                    if cid is not None:
+                        used_ids.add(cid)
                     used_fps.add(cfp)
                     kept.append(item)
 
@@ -2699,20 +2927,22 @@ class WarmDiscoverySession:
             if plan.get("playlist_name"):
                 payload["playlist_name"] = plan["playlist_name"]
 
-            self.chat_session.append_turn(message, reply, plan=plan)
-            payload["tracks"] = kept
-            if rem_artists:
-                payload["avoid_artists"] = normalize_avoid_list((payload.get("avoid_artists") or []) + rem_artists)
-            payload.update(self.chat_session.serialize())
-            self._save_payload(payload, update_archive=True)
-            self.last_playlist = payload
-            return {
-                "playlist": payload,
-                "assistant_reply": reply,
-                "history": list(self.chat_session.history),
-                "locked_ids": payload["locked_ids"],
-                "plan": plan,
-            }
+            with self._lock:
+                self.chat_session.prune_locks(kept)
+                self.chat_session.append_turn(message, reply, plan=plan)
+                payload["tracks"] = kept
+                if rem_artists:
+                    payload["avoid_artists"] = normalize_avoid_list((payload.get("avoid_artists") or []) + rem_artists)
+                payload.update(self.chat_session.serialize())
+                self._save_payload(payload, update_archive=True)
+                self.last_playlist = payload
+                return {
+                    "playlist": payload,
+                    "assistant_reply": reply,
+                    "history": list(self.chat_session.history),
+                    "locked_ids": payload["locked_ids"],
+                    "plan": plan,
+                }
 
     def update_current_playlist(
         self, playlist_name=None, playlist_description=None, order_indices=None, remove_indices=None
@@ -2723,6 +2953,7 @@ class WarmDiscoverySession:
             if not isinstance(payload, dict) or not payload.get("tracks"):
                 raise ValueError("No active playlist loaded to edit.")
 
+            self.chat_session.load_from_payload(payload)
             tracks = list(payload["tracks"])
             if order_indices is not None:
                 if len(order_indices) != len(tracks) or set(order_indices) != set(range(len(tracks))):
@@ -2731,13 +2962,18 @@ class WarmDiscoverySession:
 
             if remove_indices:
                 rm_set = set(remove_indices)
+                for idx in rm_set:
+                    if 0 <= idx < len(tracks) and self.chat_session.is_locked(tracks[idx]):
+                        raise ValueError("Cannot remove a locked track. Unlock it first.")
                 tracks = [tr for idx, tr in enumerate(tracks) if idx not in rm_set]
 
             if playlist_name is not None and str(playlist_name).strip():
                 payload["playlist_name"] = str(playlist_name).strip()[:100]
             if playlist_description is not None:
                 payload["playlist_description"] = str(playlist_description).strip()[:300]
+            self.chat_session.prune_locks(tracks)
             payload["tracks"] = tracks
+            payload.update(self.chat_session.serialize())
 
             self._save_payload(payload, update_archive=True)
             self.last_playlist = payload
@@ -2761,31 +2997,47 @@ class WarmDiscoverySession:
         if not isinstance(friend_summary, dict) or not friend_summary.get("master_taste_centroid"):
             raise ValueError("Friend JSON must contain a valid 'master_taste_centroid' vector.")
 
-        with self._lock:
+        with self._gen_lock:
             self._ensure_vectors_loaded(log_cb=log_cb)
-            friend_vec = np.array(friend_summary["master_taste_centroid"], dtype=float)
+            try:
+                friend_vec = np.array(friend_summary["master_taste_centroid"], dtype=float).reshape(-1)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Friend 'master_taste_centroid' must contain numeric values.") from exc
             if friend_vec.shape != self.master_centroid.shape:
                 raise ValueError(
                     f"Vector dimensionality mismatch: expected {self.master_centroid.shape}, got {friend_vec.shape}."
                 )
+            if not np.all(np.isfinite(friend_vec)):
+                raise ValueError("Friend 'master_taste_centroid' contains non-finite values (NaN/Inf).")
 
             f_norm = float(np.linalg.norm(friend_vec))
-            if f_norm > 0:
-                friend_vec = friend_vec / f_norm
+            if not math.isfinite(f_norm) or f_norm <= 1e-8:
+                raise ValueError("Friend 'master_taste_centroid' must be a non-zero vector.")
+            friend_vec = friend_vec / f_norm
 
             cos_sim = float(cosine_similarity([self.master_centroid], [friend_vec])[0][0])
             compatibility_pct = round(max(0.0, min(100.0, ((cos_sim + 0.15) / 1.15) * 100.0)), 1)
 
             shared_vibes = []
             for mc in self.clusters:
-                mv = np.array(mc.get("centroid_vector") or [], dtype=float)
-                if mv.shape != friend_vec.shape:
+                try:
+                    mv = np.array(mc.get("centroid_vector") or [], dtype=float).reshape(-1)
+                except (TypeError, ValueError):
+                    continue
+                if mv.shape != friend_vec.shape or not np.all(np.isfinite(mv)):
                     continue
                 for fc in friend_summary.get("clusters") or []:
-                    fv = np.array(fc.get("centroid_vector") or [], dtype=float)
-                    if fv.shape != friend_vec.shape:
+                    if not isinstance(fc, dict):
+                        continue
+                    try:
+                        fv = np.array(fc.get("centroid_vector") or [], dtype=float).reshape(-1)
+                    except (TypeError, ValueError):
+                        continue
+                    if fv.shape != friend_vec.shape or not np.all(np.isfinite(fv)):
                         continue
                     sim = float(cosine_similarity([mv], [fv])[0][0])
+                    if not math.isfinite(sim):
+                        continue
                     shared_vibes.append(
                         {
                             "my_cluster": mc.get("vibe_label"),
@@ -2795,7 +3047,7 @@ class WarmDiscoverySession:
                     )
             shared_vibes.sort(key=lambda x: x["similarity_pct"], reverse=True)
 
-            ratio = max(0.0, min(1.0, float(blend_ratio)))
+            ratio = max(0.0, min(1.0, _safe_float(blend_ratio, 0.5)))
             shared_centroid = ((1.0 - ratio) * self.master_centroid) + (ratio * friend_vec)
             s_norm = float(np.linalg.norm(shared_centroid))
             if s_norm > 0:
@@ -2815,7 +3067,7 @@ class WarmDiscoverySession:
             res["shared_vibes"] = shared_vibes[:3]
             return res
 
-    def _resolve_playlist_uris(self, playlist_id=None):
+    def _resolve_playlist_uris(self, playlist_id=None, sp=None):
         with self._lock:
             if playlist_id and playlist_id != "last":
                 data = load_archived_playlist(playlist_id)
@@ -2825,28 +3077,43 @@ class WarmDiscoverySession:
                 data = self.last_playlist or load_json_safe(LAST_PL_PATH)
                 if not isinstance(data, dict) or not data.get("tracks"):
                     raise ValueError("No active playlist loaded.")
-            uris = [
-                f"spotify:track:{t['id']}"
-                for t in (data.get("tracks") or [])
-                if isinstance(t, dict) and is_valid_spotify_id(t.get("id"))
-            ]
-            if not uris:
-                raise ValueError("Playlist contains no valid Spotify track IDs.")
-            return data, uris
+            tracks = list(data.get("tracks") or [])
+
+        uris = []
+        unresolved = []
+        for t in tracks:
+            if not isinstance(t, dict):
+                continue
+            sp_id = t.get("spotify_id") if is_valid_spotify_id(t.get("spotify_id")) else None
+            if not sp_id and is_valid_spotify_id(t.get("id")):
+                sp_id = t.get("id")
+            if sp_id:
+                uris.append(f"spotify:track:{sp_id}")
+            else:
+                unresolved.append(t)
+        if not uris and unresolved and sp is not None:
+            resolved = resolve_tracks_for_spotify(unresolved, sp)
+            uris = resolved.get("uris") or []
+        if not uris:
+            raise ValueError("Playlist contains no valid Spotify track IDs.")
+        return data, uris
 
     def queue_current_playlist(self, playlist_id=None, max_items=30, log_cb=None):
-        _, uris = self._resolve_playlist_uris(playlist_id=playlist_id)
-        sp = self._ensure_spotify(log_cb=log_cb)
-        return queue_tracks_on_spotify(sp, uris, max_items=max_items)
+        with self._gen_lock:
+            sp = self._ensure_spotify(log_cb=log_cb)
+            _, uris = self._resolve_playlist_uris(playlist_id=playlist_id, sp=sp)
+            return queue_tracks_on_spotify(sp, uris, max_items=max_items)
 
     def play_current_playlist(self, playlist_id=None, device_id=None, log_cb=None):
-        _, uris = self._resolve_playlist_uris(playlist_id=playlist_id)
-        sp = self._ensure_spotify(log_cb=log_cb)
-        return start_spotify_playback(sp, uris, device_id=device_id)
+        with self._gen_lock:
+            sp = self._ensure_spotify(log_cb=log_cb)
+            _, uris = self._resolve_playlist_uris(playlist_id=playlist_id, sp=sp)
+            return start_spotify_playback(sp, uris, device_id=device_id)
 
     def get_playback_queue(self, log_cb=None):
-        sp = self._ensure_spotify(log_cb=log_cb)
-        return get_user_playback_queue(sp)
+        with self._gen_lock:
+            sp = self._ensure_spotify(log_cb=log_cb)
+            return get_user_playback_queue(sp)
 
     def get_release_radar(
         self, days=45, max_artists=20, save_as_playlist=False, flow_mode="mmr", log_cb=None
@@ -2854,81 +3121,88 @@ class WarmDiscoverySession:
         """Scan recent albums & singles from the user's Top + Followed artists (replaces removed /browse/new-releases)."""
         from reccobeats_client import fetch_audio_features_batch
 
-        profile = load_json_safe(os.path.join(STAGE1_DIR, "user_music_profile.json"))
-        if not isinstance(profile, dict):
-            raise FileNotFoundError("user_music_profile.json not found. Run Stage 1 Spotify Sync first.")
+        with self._gen_lock:
+            profile = load_json_safe(os.path.join(STAGE1_DIR, "user_music_profile.json"))
+            if not isinstance(profile, dict):
+                raise FileNotFoundError("user_music_profile.json not found. Run Stage 1 Spotify Sync first.")
 
-        artist_ids = []
-        seen = set()
-        for src in (
-            (profile.get("artists") or {}).get("short_term") or [],
-            profile.get("followed_artists") or [],
-            (profile.get("artists") or {}).get("medium_term") or [],
-        ):
-            for art in src:
-                if isinstance(art, dict) and art.get("id") and art["id"] not in seen:
-                    seen.add(art["id"])
-                    artist_ids.append(art["id"])
+            artist_ids = []
+            seen = set()
+            for src in (
+                (profile.get("artists") or {}).get("short_term") or [],
+                profile.get("followed_artists") or [],
+                (profile.get("artists") or {}).get("medium_term") or [],
+            ):
+                for art in src:
+                    if isinstance(art, dict) and art.get("id") and art["id"] not in seen:
+                        seen.add(art["id"])
+                        artist_ids.append(art["id"])
 
-        if not artist_ids:
-            raise ValueError("No top or followed artist IDs found in Stage 1 profile.")
+            if not artist_ids:
+                raise ValueError("No top or followed artist IDs found in Stage 1 profile.")
 
-        sp = self._ensure_spotify(log_cb=log_cb)
-        raw_radar = fetch_personal_release_radar(sp, artist_ids, days=days, max_artists=max_artists)
+            sp = self._ensure_spotify(log_cb=log_cb)
+            raw_radar = fetch_personal_release_radar(sp, artist_ids, days=days, max_artists=max_artists)
 
-        disliked_ids, disliked_fps = get_disliked_sets()
-        avoid_art = self.session_avoid_artists
-        filtered = []
-        for tr in raw_radar.get("tracks") or []:
-            fp = get_track_fingerprint(tr.get("name", ""), tr.get("artist", ""))
-            if tr.get("id") in disliked_ids or fp in disliked_fps:
-                continue
-            if matches_avoided_artist(tr.get("artist", ""), avoid_art):
-                continue
-            filtered.append(tr)
+            disliked_ids, disliked_fps = get_disliked_sets()
+            avoid_art = list(self.session_avoid_artists)
+            filtered = []
+            for tr in raw_radar.get("tracks") or []:
+                fp = get_track_fingerprint(tr.get("name", ""), tr.get("artist", ""))
+                if tr.get("id") in disliked_ids or fp in disliked_fps:
+                    continue
+                if matches_avoided_artist(tr.get("artist", ""), avoid_art):
+                    continue
+                filtered.append(tr)
 
-        tids = [t["id"] for t in filtered if is_valid_spotify_id(t.get("id"))]
-        af_map = {}
-        if tids:
-            try:
-                af_map = fetch_audio_features_batch(tids)
-            except Exception:
-                af_map = {}
+            tids = [t["id"] for t in filtered if is_valid_spotify_id(t.get("id"))]
+            af_map = {}
+            if tids:
+                try:
+                    af_map = fetch_audio_features_batch(tids)
+                except Exception:
+                    af_map = {}
 
-        enriched = []
-        for tr in filtered:
-            item = dict(tr)
-            af = af_map.get(tr["id"], {})
-            real_af = af if is_real_audio_features(af) else {}
-            item["bpm"] = real_af.get("bpm")
-            item["energy"] = real_af.get("energy")
-            item["valence"] = real_af.get("valence")
-            item["key"] = real_af.get("key")
-            item["mode"] = real_af.get("mode")
-            item["camelot"] = format_camelot_label(real_af.get("key"), real_af.get("mode"))
-            enriched.append(item)
+            enriched = []
+            for tr in filtered:
+                item = dict(tr)
+                af = af_map.get(tr["id"], {})
+                real_af = af if is_real_audio_features(af) else {}
+                item["bpm"] = real_af.get("bpm")
+                item["energy"] = real_af.get("energy")
+                item["valence"] = real_af.get("valence")
+                item["key"] = real_af.get("key")
+                item["mode"] = real_af.get("mode")
+                item["camelot"] = format_camelot_label(real_af.get("key"), real_af.get("mode"))
+                enriched.append(item)
 
-        sequenced = sequence_playlist_tracks(enriched, flow_mode=flow_mode or "mmr")
-        saved_payload = None
-        if save_as_playlist and sequenced:
-            saved_payload = {
-                "prompt": f"Personal Release Radar (last {days} days across {min(len(artist_ids), int(max_artists))} artists)",
-                "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-                "playlist_name": f"Release Radar ({days}d)",
-                "playlist_description": "Fresh albums and singles from your Top & Followed Spotify artists.",
-                "flow_mode": flow_mode or "mmr",
-                "avoid_artists": list(avoid_art),
-                "avoid_genres": list(self.session_avoid_genres),
+            sequenced = sequence_playlist_tracks(enriched, flow_mode=flow_mode or "mmr")
+            saved_payload = None
+            if save_as_playlist and sequenced:
+                saved_payload = {
+                    "prompt": f"Personal Release Radar (last {days} days across {min(len(artist_ids), int(max_artists))} artists)",
+                    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+                    "playlist_name": f"Release Radar ({days}d)",
+                    "playlist_description": "Fresh albums and singles from your Top & Followed Spotify artists.",
+                    "flow_mode": flow_mode or "mmr",
+                    "avoid_artists": list(avoid_art),
+                    "avoid_genres": list(self.session_avoid_genres),
+                    "chat_history": [],
+                    "locked_ids": [],
+                    "locked_keys": [],
+                    "tracks": sequenced,
+                }
+                with self._lock:
+                    self.chat_session.reset()
+                    self.last_candidates = []
+                    self._save_payload(saved_payload, update_archive=True)
+                    self.last_playlist = saved_payload
+
+            return {
+                "releases": raw_radar.get("releases") or [],
                 "tracks": sequenced,
+                "playlist": saved_payload,
             }
-            self._save_payload(saved_payload, update_archive=True)
-            self.last_playlist = saved_payload
-
-        return {
-            "releases": raw_radar.get("releases") or [],
-            "tracks": sequenced,
-            "playlist": saved_payload,
-        }
 
 
 def _view_last_playlist(last_pl_path):
