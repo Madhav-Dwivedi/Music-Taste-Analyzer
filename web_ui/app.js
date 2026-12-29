@@ -31,6 +31,12 @@
         mapFilterTimer: null,
         mapTraceIndex: [],
         mapMaxWeight: 0,
+        mapDataSig: null,
+        guardrailsDirty: false,
+        playlistMutating: false,
+        consoleLines: [],
+        librarySearchCtrl: null,
+        syncRatioUi: null,
     };
 
     const CLUSTER_COLORS = [
@@ -398,8 +404,10 @@
         try {
             const data = await apiJson("/api/status");
             state.status = data;
-            state.avoidArtists = data.studio.session_avoid_artists || [];
-            state.avoidGenres = data.studio.session_avoid_genres || [];
+            if (!state.guardrailsDirty) {
+                state.avoidArtists = data.studio.session_avoid_artists || [];
+                state.avoidGenres = data.studio.session_avoid_genres || [];
+            }
             if (data.active_provider) {
                 state.activeProvider = data.active_provider;
                 const provSel = document.getElementById("activeProviderSelect");
@@ -562,18 +570,25 @@
     }
 
     async function pushSessionGuardrails(persist = false) {
-        const res = await apiJson("/api/session/exclusions", {
-            method: "POST",
-            body: {
-                avoid_artists: state.avoidArtists,
-                avoid_genres: state.avoidGenres,
-                persist,
-            },
-        });
-        state.avoidArtists = res.avoid_artists || [];
-        state.avoidGenres = res.avoid_genres || [];
-        renderGuardrailsUI();
-        showToast(persist ? "Guardrails saved to session & persistent defaults." : "Session guardrails updated.", "ok");
+        try {
+            const res = await apiJson("/api/session/exclusions", {
+                method: "POST",
+                body: {
+                    avoid_artists: state.avoidArtists,
+                    avoid_genres: state.avoidGenres,
+                    persist,
+                },
+            });
+            state.avoidArtists = res.avoid_artists || [];
+            state.avoidGenres = res.avoid_genres || [];
+            state.guardrailsDirty = false;
+            renderGuardrailsUI();
+            showToast(persist ? "Guardrails saved to session & persistent defaults." : "Session guardrails updated.", "ok");
+            return true;
+        } catch (err) {
+            showToast(err.message, "err");
+            return false;
+        }
     }
 
     // =====================================================
@@ -602,12 +617,15 @@
         );
     }
 
+    const MAX_CONSOLE_LINES = 2000;
+
     function appendConsoleLine(line) {
         const out = document.getElementById("consoleOutput");
-        if (out.textContent === "Waiting for pipeline activity...") {
-            out.textContent = "";
+        state.consoleLines.push(String(line ?? ""));
+        if (state.consoleLines.length > MAX_CONSOLE_LINES) {
+            state.consoleLines = state.consoleLines.slice(-MAX_CONSOLE_LINES);
         }
-        out.textContent += (out.textContent ? "\n" : "") + line;
+        out.textContent = state.consoleLines.join("\n");
         out.scrollTop = out.scrollHeight;
     }
 
@@ -617,25 +635,38 @@
         state.sse = es;
 
         es.addEventListener("snapshot", (ev) => {
-            const snap = JSON.parse(ev.data);
-            const out = document.getElementById("consoleOutput");
-            out.textContent = (snap.logs && snap.logs.length) ? snap.logs.join("\n") : "Waiting for pipeline activity...";
-            out.scrollTop = out.scrollHeight;
-            updateJobIndicators(snap.job || {});
+            try {
+                const snap = JSON.parse(ev.data);
+                const out = document.getElementById("consoleOutput");
+                state.consoleLines = Array.isArray(snap.logs) ? snap.logs.slice(-MAX_CONSOLE_LINES) : [];
+                out.textContent = state.consoleLines.length ? state.consoleLines.join("\n") : "Waiting for pipeline activity...";
+                out.scrollTop = out.scrollHeight;
+                updateJobIndicators(snap.job || {});
+            } catch (_) {
+                /* ignore malformed SSE frame */
+            }
         });
 
         es.addEventListener("log", (ev) => {
-            const payload = JSON.parse(ev.data);
-            appendConsoleLine(payload.line || "");
+            try {
+                const payload = JSON.parse(ev.data);
+                appendConsoleLine(payload.line || "");
+            } catch (_) {
+                /* ignore malformed SSE frame */
+            }
         });
 
         es.addEventListener("state", (ev) => {
-            const job = JSON.parse(ev.data);
-            updateJobIndicators(job);
-            if (job.status && job.status !== "running") {
-                refreshStatus();
-                if (job.status === "completed") showToast(`${job.label} completed!`, "ok");
-                if (job.status === "failed") showToast(`${job.label} failed (exit ${job.exit_code}).`, "err");
+            try {
+                const job = JSON.parse(ev.data);
+                updateJobIndicators(job);
+                if (job.status && job.status !== "running") {
+                    refreshStatus();
+                    if (job.status === "completed") showToast(`${job.label} completed!`, "ok");
+                    if (job.status === "failed") showToast(`${job.label} failed (exit ${job.exit_code}).`, "err");
+                }
+            } catch (_) {
+                /* ignore malformed SSE frame */
             }
         });
     }
@@ -643,6 +674,7 @@
     async function startJob(jobType, extra = {}) {
         try {
             document.getElementById("consoleDrawer").classList.remove("collapsed");
+            state.consoleLines = [];
             document.getElementById("consoleOutput").textContent = "";
             await apiJson("/api/jobs/run", {
                 method: "POST",
@@ -813,7 +845,7 @@
                     <td>
                         <div class="btn-row" style="gap:4px;">
                             <button class="btn btn-xs track-lock-btn ${isLocked ? "active-lock" : ""}" data-track-id="${escapeHtml(t.id || "")}" data-locked="${isLocked ? "1" : "0"}" type="button" title="${isLocked ? "Unlock track" : "Lock track during DJ chat"}">${lockSvg}</button>
-                            ${canPreview ? `<button class="btn btn-xs preview-btn" data-sp-id="${escapeHtml(spId)}" data-vid="${escapeHtml(vid)}" data-provider="${escapeHtml(prov)}" data-title="${escapeHtml(t.name)} — ${escapeHtml(t.artist)}" type="button" title="Preview">▶</button>` : ""}
+                            ${canPreview ? `<button class="btn btn-xs preview-btn" data-sp-id="${escapeHtml(spId)}" data-vid="${escapeHtml(vid)}" data-provider="${escapeHtml(prov)}" data-name="${escapeHtml(t.name)}" data-artist="${escapeHtml(t.artist)}" data-title="${escapeHtml(t.name)} — ${escapeHtml(t.artist)}" type="button" title="Preview">▶</button>` : ""}
                             ${spId ? `<button class="btn btn-xs save-lib-btn" data-id="${escapeHtml(spId)}" data-title="${escapeHtml(t.name)}" type="button" title="Save to Spotify Library">♡</button>` : ""}
                             <button class="btn btn-xs fb-btn like-btn ${isLiked ? "active-like" : ""}" data-idx="${idx}" type="button" title="Like track">+</button>
                             <button class="btn btn-xs fb-btn dislike-btn ${isDisliked ? "active-dislike" : ""}" data-idx="${idx}" type="button" title="Dislike track (block future)">−</button>
@@ -867,7 +899,7 @@
     // =====================================================
     // TASTE MAP (2D / 3D / RADAR)
     // =====================================================
-    async function loadTasteMap() {
+    async function loadTasteMap(force = false) {
         try {
             const data = await apiJson("/api/taste-map");
             const emptyEl = document.getElementById("mapEmptyState");
@@ -875,10 +907,21 @@
             if (!data.available) {
                 emptyEl.style.display = "block";
                 contentEl.style.display = "none";
+                state.mapData = null;
+                state.mapDataSig = null;
                 return;
             }
             emptyEl.style.display = "none";
             contentEl.style.display = "block";
+            const nextSig = `${data.generated_at || ""}|${(data.tracks || []).length}|${(data.clusters || []).length}|${data.projection_method || "pca"}|${(data.clusters || []).map((c) => c.vibe_label || "").join(",")}`;
+            if (!force && state.mapData && state.mapDataSig === nextSig) {
+                const activePlot = getActivePlotEl();
+                if (typeof Plotly !== "undefined" && activePlot?.data) {
+                    Plotly.Plots?.resize?.(activePlot);
+                }
+                return;
+            }
+            state.mapDataSig = nextSig;
             state.mapData = data;
             state.drillClusterId = null;
 
@@ -1191,8 +1234,9 @@
             return p;
         };
 
-        if (withLoader && state.is3d && active) {
-            return runWithMapLoader(`Zooming into ${active.vibe_label}…`, applyView);
+        if (withLoader && state.is3d) {
+            const loaderMsg = active ? `Zooming into ${active.vibe_label}…` : "Returning to full taste map…";
+            return runWithMapLoader(loaderMsg, applyView);
         }
         return applyView();
     }
@@ -1238,6 +1282,14 @@
             state.mapCacheSource = data;
             state.overviewRenderedKey = null;
             state.drillRenderedKey = null;
+            const drillEl = document.getElementById("tasteMapDrillPlot");
+            if (drillEl && drillEl.data && typeof Plotly.purge === "function") {
+                try {
+                    Plotly.purge(drillEl);
+                } catch (_) {
+                    /* ignore */
+                }
+            }
         }
         const cacheKey = `${state.is3d ? "3d" : "2d"}:${isDrilled ? activeDrill.cluster_id : "all"}:${showCentroids ? 1 : 0}:${showEraPath ? 1 : 0}`;
         let cached = state.mapViewCache.get(cacheKey);
@@ -1261,6 +1313,7 @@
             if (firstCloud && firstCloud.visible !== showClouds) {
                 updateTasteMapClouds();
             }
+            Plotly.Plots?.resize?.(plotEl);
             return Promise.resolve();
         }
 
@@ -1416,7 +1469,7 @@
                     x, y,
                     mode: "markers",
                     type: state.is3d ? "scatter3d" : "scattergl",
-                    name: legendName,
+                    name: plotlyText(legendName),
                     text: texts,
                     customdata: meta,
                     hoverinfo: "text",
@@ -1459,7 +1512,7 @@
                     name: "Cluster Centers",
                     showlegend: false,
                     hoverinfo: "skip",
-                    text: centroids.map((ct) => ct.label),
+                    text: centroids.map((ct) => plotlyText(ct.label)),
                     textposition: "top center",
                     textfont: {
                         color: "#ededed",
@@ -1790,8 +1843,9 @@
                 .join("");
 
             if (typeof Plotly !== "undefined") {
+                const plotAnalyticsFn = typeof Plotly.react === "function" ? Plotly.react : Plotly.newPlot;
                 const yrs = data.yearly_evolution || [];
-                Plotly.newPlot(
+                plotAnalyticsFn(
                     "yearlyChartPlot",
                     [
                         { x: yrs.map((r) => r.year), y: yrs.map((r) => r.hours), type: "bar", name: "Hours", marker: { color: "#85858b" } },
@@ -1810,7 +1864,7 @@
                 );
 
                 const hrs = data.hourly_distribution || [];
-                Plotly.newPlot(
+                plotAnalyticsFn(
                     "hourlyChartPlot",
                     [{ x: hrs.map((h) => `${h.hour}:00`), y: hrs.map((h) => h.plays), type: "bar", marker: { color: "rgba(229, 160, 75, 0.72)" } }],
                     {
@@ -2017,7 +2071,7 @@
         }
     }
 
-    function toggleOllamaBox() {
+    function toggleOllamaBox(clearTransient = false) {
         const backend = document.getElementById("prefLlmBackend").value;
         const ollamaBox = document.getElementById("ollamaConfigBox");
         const cloudBox = document.getElementById("cloudLlmConfigBox");
@@ -2026,6 +2080,12 @@
         if (ollamaBox) ollamaBox.style.display = (backend === "ollama" || backend === "openai_local") ? "block" : "none";
         if (cloudBox) cloudBox.style.display = isCloud ? "block" : "none";
         if (tierCards) tierCards.style.display = isCloud ? "none" : "grid";
+        if (clearTransient) {
+            const keyEl = document.getElementById("prefCloudApiKey");
+            if (keyEl) keyEl.value = "";
+            const testSt = document.getElementById("llmTestStatus");
+            if (testSt) testSt.textContent = "";
+        }
         if (isCloud) renderCloudProviderConfig(backend);
     }
 
@@ -2268,13 +2328,10 @@
         if (preset.local_only != null) document.getElementById("studioLocalOnly").checked = Boolean(preset.local_only);
         if (preset.clean_only != null) document.getElementById("studioCleanOnly").checked = Boolean(preset.clean_only);
         if (preset.deep_cuts != null) document.getElementById("studioDeepCuts").checked = Boolean(preset.deep_cuts);
+        if (typeof state.syncRatioUi === "function") state.syncRatioUi();
 
-        try {
-            await pushSessionGuardrails(false);
-            showToast(`Applied mode "${name}"!`, "ok");
-        } catch (err) {
-            showToast(err.message, "err");
-        }
+        const ok = await pushSessionGuardrails(false);
+        if (ok) showToast(`Applied mode "${name}"!`, "ok");
     }
 
     async function uploadHistoryFiles(fileList) {
@@ -2310,13 +2367,23 @@
     }
 
     async function fetchLibrarySuggestions(query) {
+        if (state.librarySearchCtrl) {
+            state.librarySearchCtrl.abort();
+        }
+        const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        state.librarySearchCtrl = ctrl;
         try {
-            const res = await apiJson(`/api/library/search?q=${encodeURIComponent(query || "")}&limit=15`);
+            const res = await apiJson(
+                `/api/library/search?q=${encodeURIComponent(query || "")}&limit=15`,
+                ctrl ? { signal: ctrl.signal } : {}
+            );
+            if (state.librarySearchCtrl !== ctrl) return;
             const dl = document.getElementById("localTrackDatalist");
             dl.innerHTML = (res.results || [])
                 .map((r) => `<option value="${escapeHtml(r.name)} - ${escapeHtml(r.artist)}"></option>`)
                 .join("");
         } catch (err) {
+            if (err && err.name === "AbortError") return;
             console.error(err);
         }
     }
@@ -2520,6 +2587,7 @@
             document.getElementById("consoleDrawer").classList.toggle("collapsed");
         });
         document.getElementById("btnClearConsole").addEventListener("click", () => {
+            state.consoleLines = [];
             document.getElementById("consoleOutput").textContent = "";
         });
         document.getElementById("btnCancelJob").addEventListener("click", async () => {
@@ -2656,6 +2724,7 @@
                 if (!arr.some((existing) => existing.toLowerCase() === it.toLowerCase())) arr.push(it);
             });
             inp.value = "";
+            state.guardrailsDirty = true;
             renderGuardrailsUI();
         };
         document.getElementById("btnAddAvoidArtist").addEventListener("click", () => addChip("artist", "dashAvoidArtistInput"));
@@ -2674,6 +2743,7 @@
                 const idx = parseInt(btn.dataset.idx, 10);
                 if (btn.dataset.kind === "artist") state.avoidArtists.splice(idx, 1);
                 else state.avoidGenres.splice(idx, 1);
+                state.guardrailsDirty = true;
                 renderGuardrailsUI();
             });
         });
@@ -2681,8 +2751,8 @@
         document.getElementById("btnApplySessionGuardrails").addEventListener("click", () => pushSessionGuardrails(false));
         document.getElementById("btnSaveGuardrailsPrefs").addEventListener("click", () => pushSessionGuardrails(true));
         document.getElementById("btnRebuildWithGuardrails").addEventListener("click", async () => {
-            await pushSessionGuardrails(false);
-            await startJob("stage2", { force_reembed: false, ...collectEraPayload() });
+            const ok = await pushSessionGuardrails(false);
+            if (ok) await startJob("stage2", { force_reembed: false, ...collectEraPayload() });
         });
 
         // Studio Sub-modes & Generators
@@ -2757,6 +2827,7 @@
                 ratioVal.textContent = `${ratioSlider.value}% library`;
             }
         };
+        state.syncRatioUi = syncRatioUi;
         if (ratioSlider && ratioAuto) {
             ratioAuto.addEventListener("change", syncRatioUi);
             ratioSlider.addEventListener("input", syncRatioUi);
@@ -2781,6 +2852,24 @@
 
         let activeStudioEs = null;
         let activeStudioRunId = null;
+
+        const setStudioGenBusy = (busy) => {
+            ["btnGeneratePlaylist", "btnContinuePlaying", "btnGenerateBridge", "btnGenerateBlend", "btnRefinePlaylist"].forEach((id) => {
+                const el = document.getElementById(id);
+                if (el) el.disabled = Boolean(busy);
+            });
+        };
+
+        window.addEventListener("pagehide", () => {
+            if (activeStudioEs) {
+                try { activeStudioEs.close(); } catch (_) {}
+                activeStudioEs = null;
+            }
+            if (state.sse) {
+                try { state.sse.close(); } catch (_) {}
+                state.sse = null;
+            }
+        });
 
         const updateStudioProgressUi = (ev) => {
             const panel = document.getElementById("studioProgressPanel");
@@ -2859,7 +2948,7 @@
                 activeStudioEs.close();
                 activeStudioEs = null;
             }
-            btn.disabled = true;
+            setStudioGenBusy(true);
             btn.textContent = "Generating playlist...";
             if (cancelBtn) cancelBtn.disabled = false;
             updateStudioProgressUi({ step: 1, pct: 4, detail: "Starting generation" });
@@ -2873,7 +2962,10 @@
                 await new Promise((resolve) => {
                     const es = new EventSource(`/api/studio/generate/stream?run_id=${encodeURIComponent(startRes.run_id)}`);
                     activeStudioEs = es;
+                    let settled = false;
                     const finish = () => {
+                        if (settled) return;
+                        settled = true;
                         es.close();
                         if (activeStudioEs === es) activeStudioEs = null;
                         activeStudioRunId = null;
@@ -2906,7 +2998,7 @@
                         showToast("Playlist generation cancelled.", "info");
                         finish();
                     });
-                    es.addEventListener("error", (e) => {
+                    es.addEventListener("run_error", (e) => {
                         let errMsg = "Playlist generation failed.";
                         try {
                             if (e && e.data) {
@@ -2917,12 +3009,18 @@
                         showToast(errMsg, "err");
                         finish();
                     });
+                    es.onerror = () => {
+                        if (!settled) {
+                            showToast("Lost connection to Studio generation stream.", "err");
+                            finish();
+                        }
+                    };
                 });
             } catch (err) {
                 showToast(err.message, "err");
             } finally {
                 if (panel) panel.style.display = "none";
-                btn.disabled = false;
+                setStudioGenBusy(false);
                 btn.textContent = "Generate playlist";
             }
         });
@@ -3072,11 +3170,13 @@
         });
 
         const runRefine = async () => {
+            if (state.playlistMutating) return;
             const inp = document.getElementById("refineInput");
             const instr = inp.value.trim();
             if (!instr) return;
             const btn = document.getElementById("btnRefinePlaylist");
             const vaEl = document.getElementById("studioVerifyAudio");
+            state.playlistMutating = true;
             btn.disabled = true;
             try {
                 const res = await apiJson("/api/studio/chat", {
@@ -3094,6 +3194,7 @@
             } catch (err) {
                 showToast(err.message, "err");
             } finally {
+                state.playlistMutating = false;
                 btn.disabled = false;
             }
         };
@@ -3109,9 +3210,11 @@
         studioBody.addEventListener("click", async (e) => {
             const lockBtn = e.target.closest(".track-lock-btn");
             if (lockBtn) {
+                if (state.playlistMutating) return;
                 const trackId = lockBtn.dataset.trackId;
                 const nextLocked = lockBtn.dataset.locked !== "1";
                 if (!trackId) return;
+                state.playlistMutating = true;
                 lockBtn.disabled = true;
                 try {
                     const res = await apiJson("/api/studio/lock", {
@@ -3122,6 +3225,7 @@
                 } catch (err) {
                     showToast(err.message, "err");
                 } finally {
+                    state.playlistMutating = false;
                     lockBtn.disabled = false;
                 }
                 return;
@@ -3134,7 +3238,8 @@
                         spotify_id: prevBtn.dataset.spId || "",
                         video_id: prevBtn.dataset.vid || "",
                         provider: prevBtn.dataset.provider || "",
-                        name: prevBtn.dataset.title || "",
+                        name: prevBtn.dataset.name || prevBtn.dataset.title || "",
+                        artist: prevBtn.dataset.artist || "",
                     },
                     prevBtn.dataset.title || ""
                 );
@@ -3184,7 +3289,10 @@
 
             const removeBtn = e.target.closest(".remove-btn");
             if (removeBtn) {
+                if (state.playlistMutating) return;
                 const idx = parseInt(removeBtn.dataset.idx, 10);
+                state.playlistMutating = true;
+                removeBtn.disabled = true;
                 try {
                     const res = await apiJson("/api/studio/edit", {
                         method: "POST",
@@ -3194,13 +3302,17 @@
                     showToast("Removed track from playlist.", "ok");
                 } catch (err) {
                     showToast(err.message, "err");
+                } finally {
+                    state.playlistMutating = false;
+                    removeBtn.disabled = false;
                 }
                 return;
             }
 
             const swapBtn = e.target.closest(".swap-btn");
-            if (!swapBtn) return;
+            if (!swapBtn || state.playlistMutating) return;
             const idx = parseInt(swapBtn.dataset.idx, 10);
+            state.playlistMutating = true;
             swapBtn.disabled = true;
             try {
                 const res = await apiJson("/api/studio/swap", { method: "POST", body: { drop_index: idx } });
@@ -3209,6 +3321,7 @@
             } catch (err) {
                 showToast(err.message, "err");
             } finally {
+                state.playlistMutating = false;
                 swapBtn.disabled = false;
             }
         });
@@ -3237,7 +3350,7 @@
             e.preventDefault();
             const targetTr = e.target.closest("tr[data-idx]");
             studioBody.querySelectorAll("tr").forEach((r) => r.classList.remove("dragging", "drag-over"));
-            if (!targetTr || state.dragSrcIdx == null) return;
+            if (!targetTr || state.dragSrcIdx == null || state.playlistMutating) return;
             const dstIdx = parseInt(targetTr.dataset.idx, 10);
             const srcIdx = state.dragSrcIdx;
             state.dragSrcIdx = null;
@@ -3247,6 +3360,7 @@
             const order = Array.from({ length: total }, (_, i) => i);
             const [moved] = order.splice(srcIdx, 1);
             order.splice(dstIdx, 0, moved);
+            state.playlistMutating = true;
             try {
                 const res = await apiJson("/api/studio/edit", {
                     method: "POST",
@@ -3256,17 +3370,26 @@
                 showToast("Track order updated.", "ok");
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                state.playlistMutating = false;
             }
         });
 
         document.getElementById("btnResequence").addEventListener("click", async () => {
+            if (state.playlistMutating) return;
+            const btn = document.getElementById("btnResequence");
             const flow = document.getElementById("resequenceSelect").value;
+            state.playlistMutating = true;
+            btn.disabled = true;
             try {
                 const res = await apiJson("/api/studio/resequence", { method: "POST", body: { flow_mode: flow } });
                 renderPlaylistResult(res.playlist);
                 showToast(`Re-ordered playlist (${flow}).`, "ok");
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                state.playlistMutating = false;
+                btn.disabled = false;
             }
         });
 
@@ -3287,9 +3410,11 @@
         });
 
         document.getElementById("btnExportSpotify").addEventListener("click", async () => {
+            const btn = document.getElementById("btnExportSpotify");
             const pid = state.currentPlaylist?.id || "last";
             const isPub = document.getElementById("chkExportPublic").checked;
             const targetPid = document.getElementById("exportTargetSelect").value || null;
+            btn.disabled = true;
             try {
                 const res = await apiJson(`/api/playlists/${encodeURIComponent(pid)}/export-spotify`, {
                     method: "POST",
@@ -3300,6 +3425,8 @@
                 if (safeSpUrl) window.open(safeSpUrl, "_blank", "noopener,noreferrer");
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                btn.disabled = false;
             }
         });
 
@@ -3320,9 +3447,11 @@
         });
 
         document.getElementById("btnExportYtm").addEventListener("click", async () => {
+            const btn = document.getElementById("btnExportYtm");
             const pid = state.currentPlaylist?.id || "last";
             const targetPid = document.getElementById("ytmTargetSelect").value || null;
             const isPub = document.getElementById("chkExportPublic").checked;
+            btn.disabled = true;
             try {
                 const res = await apiJson(`/api/playlists/${encodeURIComponent(pid)}/export-ytmusic`, {
                     method: "POST",
@@ -3334,10 +3463,13 @@
                 if (safeYtmUrl) window.open(safeYtmUrl, "_blank", "noopener,noreferrer");
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                btn.disabled = false;
             }
         });
 
         document.getElementById("btnTransferPlaylist").addEventListener("click", async () => {
+            const btn = document.getElementById("btnTransferPlaylist");
             const pid = state.currentPlaylist?.id || "last";
             const tracks = state.currentPlaylist?.tracks || [];
             const ytmCount = tracks.filter((t) => String(t.provider || "").toLowerCase() === "ytmusic").length;
@@ -3346,6 +3478,7 @@
             const targetPid = targetProv === "spotify"
                 ? (document.getElementById("exportTargetSelect").value || null)
                 : (document.getElementById("ytmTargetSelect").value || null);
+            btn.disabled = true;
             try {
                 const res = await apiJson(`/api/playlists/${encodeURIComponent(pid)}/transfer`, {
                     method: "POST",
@@ -3366,21 +3499,29 @@
                 }
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                btn.disabled = false;
             }
         });
 
         document.getElementById("btnPlaySpotify").addEventListener("click", async () => {
+            const btn = document.getElementById("btnPlaySpotify");
             const pid = state.currentPlaylist?.id || "last";
+            btn.disabled = true;
             try {
                 const res = await apiJson("/api/studio/play", { method: "POST", body: { playlist_id: pid } });
                 showToast(`Started playing ${res.count} track(s) on your active Spotify device!`, "ok");
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                btn.disabled = false;
             }
         });
 
         document.getElementById("btnQueueSpotify").addEventListener("click", async () => {
+            const btn = document.getElementById("btnQueueSpotify");
             const pid = state.currentPlaylist?.id || "last";
+            btn.disabled = true;
             try {
                 const res = await apiJson("/api/studio/queue", { method: "POST", body: { playlist_id: pid, max_items: 25 } });
                 if (res.queued > 0) {
@@ -3390,6 +3531,8 @@
                 }
             } catch (err) {
                 showToast(err.message, "err");
+            } finally {
+                btn.disabled = false;
             }
         });
 
@@ -3420,7 +3563,7 @@
             exitClusterDrill();
         });
         document.addEventListener("keydown", (e) => {
-            if (e.key === "Escape" && state.drillClusterId !== null) {
+            if (e.key === "Escape" && state.drillClusterId !== null && document.getElementById("tab-map")?.classList.contains("active")) {
                 exitClusterDrill();
             }
         });
@@ -3445,7 +3588,7 @@
                                 body: { cluster_id: parseInt(cid, 10), label: newLabel },
                             });
                             await refreshStatus();
-                            await loadTasteMap();
+                            await loadTasteMap(true);
                             showToast(`Updated Cluster C${cid} label.`, "ok");
                         } catch (err) {
                             showToast(err.message, "err");
@@ -3508,9 +3651,13 @@
             const delBtn = e.target.closest(".arch-del-btn");
             if (loadBtn) {
                 try {
-                    const pl = await apiJson(`/api/playlists/${encodeURIComponent(loadBtn.dataset.id)}`);
-                    renderPlaylistResult(pl);
+                    const res = await apiJson("/api/playlists/archive/activate", {
+                        method: "POST",
+                        body: { playlist_id: loadBtn.dataset.id },
+                    });
+                    renderPlaylistResult(res.playlist);
                     switchTab("studio");
+                    showToast(`Opened "${res.playlist?.playlist_name || "Archived playlist"}" in Studio.`, "ok");
                 } catch (err) {
                     showToast(err.message, "err");
                 }
@@ -3586,7 +3733,24 @@
             }
         });
 
-        document.getElementById("prefLlmBackend").addEventListener("change", toggleOllamaBox);
+        document.getElementById("prefLlmBackend").addEventListener("change", () => toggleOllamaBox(true));
+        document.getElementById("btnClearCloudKey")?.addEventListener("click", async () => {
+            const backend = document.getElementById("prefLlmBackend").value;
+            if (!["gemini", "openai", "anthropic", "openrouter"].includes(backend)) return;
+            try {
+                await apiJson("/api/preferences", {
+                    method: "POST",
+                    body: { llm_api_keys: { [backend]: "" }, sync_session: false },
+                });
+                const keyEl = document.getElementById("prefCloudApiKey");
+                if (keyEl) keyEl.value = "";
+                await loadLlmCatalog(false);
+                await refreshStatus();
+                showToast(`Cleared stored API key for ${backend}.`, "ok");
+            } catch (err) {
+                showToast(err.message, "err");
+            }
+        });
         document.getElementById("llmTierCards").addEventListener("click", (e) => {
             const card = e.target.closest(".tier-card[data-model-key]");
             if (!card) return;
@@ -3818,6 +3982,10 @@
         const vaEl = document.getElementById("studioVerifyAudio");
         if (vaEl) vaEl.checked = !Boolean(p.default_fast_mode);
         document.getElementById("chkExportPublic").checked = Boolean(p.default_public_export);
+        if (p.critic_depth != null) {
+            const cdEl = document.getElementById("studioCriticDepth");
+            if (cdEl) cdEl.value = String(p.critic_depth);
+        }
         if (p.active_provider) {
             state.activeProvider = p.active_provider;
             const provSel = document.getElementById("activeProviderSelect");
@@ -3837,7 +4005,12 @@
     window.addEventListener("plotly-ready", () => {
         if (state.mapData) {
             renderTasteMapPlot();
-            renderClusterRadar(state.mapData.clusters || []);
+            const active = getActiveDrillCluster();
+            if (active && Array.isArray(active.subclusters) && active.subclusters.length) {
+                renderClusterRadar(active.subclusters.map((sc) => ({ ...sc, cluster_id: `S${sc.sub_cluster_id}` })));
+            } else {
+                renderClusterRadar(state.mapData.clusters || []);
+            }
         }
         if (state.analytics) {
             loadAnalytics();

@@ -3,6 +3,7 @@ import codecs
 import datetime
 import importlib.util
 import json
+import math
 import mimetypes
 import os
 import re
@@ -16,7 +17,7 @@ import webbrowser
 from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from queue import Empty, Queue
+from queue import Empty, Full, Queue
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STAGE1_DIR = os.path.join(BASE_DIR, "01_Data_Extractor")
@@ -36,7 +37,7 @@ from discovery_engine import LAST_PL_PATH, WarmDiscoverySession
 from history_analytics import compute_history_analytics, find_forgotten_favorites
 from library_hygiene import analyze_library_hygiene, dedupe_spotify_playlist
 from llm_parser import get_llm_catalog_status
-from llm_providers import test_llm_connection
+from llm_providers import ALL_LLM_BACKENDS, test_llm_connection
 from reccobeats_client import get_cache_health, purge_poisoned_and_not_found
 from utils import (
     DEFAULT_AUTOMATION_SETTINGS,
@@ -52,8 +53,8 @@ from utils import (
     format_playlist_csv,
     format_playlist_m3u,
     format_playlist_markdown,
-    get_currently_playing_track,
     get_effective_preferences,
+    get_file_lock,
     get_masked_llm_keys,
     get_openvino_devices,
     get_spotify_client_id,
@@ -85,6 +86,19 @@ _YTM_PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,80}$")
 _DATE_OR_YEAR_RE = re.compile(r"^\d{4}(-\d{2}-\d{2})?$")
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_HISTORY_UPLOAD_BYTES = 250 * 1024 * 1024
+MAX_LOG_READ_BYTES = 512 * 1024
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdn.plot.ly https://www.youtube.com https://s.ytimg.com; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com data:; "
+    "img-src 'self' data: https: blob:; "
+    "media-src 'self' https: blob:; "
+    "frame-src https://open.spotify.com https://www.youtube.com https://www.youtube-nocookie.com; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
 
 
 def _is_loopback_host(host_header):
@@ -97,6 +111,36 @@ def _is_loopback_host(host_header):
     except ValueError:
         return False
     return host in _LOOPBACK_HOSTS
+
+
+def _is_allowed_host_port(raw_host, expected_port=None, allow_lan=False, bind_host=None):
+    raw = str(raw_host or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(f"http://{raw}")
+        host = (parsed.hostname or "").strip().lower()
+        port = parsed.port
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if expected_port is not None:
+        eff_port = port if port is not None else 80
+        if eff_port != int(expected_port):
+            return False
+    if host in _LOOPBACK_HOSTS:
+        return True
+    if allow_lan:
+        if bind_host and host == str(bind_host).strip().lower():
+            return True
+        import ipaddress
+        try:
+            ip = ipaddress.ip_address(host)
+            return ip.is_private or ip.is_loopback
+        except ValueError:
+            return False
+    return False
 
 
 def _parse_int_param(qs, key, default, lo, hi):
@@ -240,9 +284,20 @@ class JobManager:
         with self._lock:
             subs = list(self._subscribers)
         msg = {"event": event_name, "data": payload}
+        critical = event_name == "state"
         for q in subs:
             try:
                 q.put_nowait(msg)
+            except Full:
+                if critical:
+                    try:
+                        q.get_nowait()
+                    except Empty:
+                        pass
+                    try:
+                        q.put_nowait(msg)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -286,9 +341,9 @@ class JobManager:
 
         clus_argv = [sys.executable, os.path.join(s2_dir, "taste_clusterer.py"), "--provider", eff_provider]
         if avoid_artists is not None:
-            clus_argv.extend(["--avoid-artists", ",".join(normalize_avoid_list(avoid_artists))])
+            clus_argv.append(f"--avoid-artists={','.join(normalize_avoid_list(avoid_artists))}")
         if avoid_genres is not None:
-            clus_argv.extend(["--avoid-genres", ",".join(normalize_avoid_list(avoid_genres))])
+            clus_argv.append(f"--avoid-genres={','.join(normalize_avoid_list(avoid_genres))}")
         if era_start:
             val = str(era_start).strip()
             if not _DATE_OR_YEAR_RE.match(val):
@@ -482,22 +537,28 @@ class JobManager:
 
 def _parse_studio_generate_params(body):
     """Normalize POST /api/studio/generate and /api/studio/generate/start parameters."""
-    raw_cid = body.get("cluster_id")
-    cluster_id = int(raw_cid) if raw_cid not in (None, "") else None
-    raw_sub = body.get("sub_cluster_id")
-    sub_cid = int(raw_sub) if raw_sub not in (None, "") else None
-    raw_ratio = body.get("known_tracks_ratio")
-    known_ratio = (
-        float(raw_ratio)
-        if raw_ratio not in (None, "") and not isinstance(raw_ratio, bool)
-        else None
-    )
-    raw_tw = body.get("taste_weight")
-    taste_w = (
-        float(raw_tw)
-        if raw_tw not in (None, "") and not isinstance(raw_tw, bool)
-        else None
-    )
+    def _opt_int(val, name):
+        if val in (None, ""):
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid integer parameter '{name}'.")
+        return int(val)
+
+    def _opt_finite_float(val, name):
+        if val in (None, ""):
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"Invalid numeric parameter '{name}'.")
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise ValueError(f"Parameter '{name}' must be a finite number.")
+        return fval
+
+    cluster_id = _opt_int(body.get("cluster_id"), "cluster_id")
+    sub_cid = _opt_int(body.get("sub_cluster_id"), "sub_cluster_id")
+    size_val = _opt_int(body.get("size"), "size")
+    known_ratio = _opt_finite_float(body.get("known_tracks_ratio"), "known_tracks_ratio")
+    taste_w = _opt_finite_float(body.get("taste_weight"), "taste_weight")
     raw_va = body.get("verify_audio")
     verify_audio = bool(raw_va) if raw_va is not None else None
     raw_cd = body.get("critic_depth")
@@ -505,7 +566,7 @@ def _parse_studio_generate_params(body):
     return {
         "prompt": body.get("prompt", ""),
         "fast": bool(body.get("fast", False)),
-        "size": body.get("size"),
+        "size": size_val,
         "local_only": bool(body.get("local_only", False)),
         "cluster_id": cluster_id,
         "sub_cluster_id": sub_cid,
@@ -538,9 +599,20 @@ class StudioRunManager:
         with self._lock:
             subs = list(run["subscribers"])
         msg = {"event": event_name, "data": data}
+        critical = event_name in ("complete", "cancelled", "run_error")
         for q in subs:
             try:
                 q.put_nowait(msg)
+            except Full:
+                if critical:
+                    try:
+                        q.get_nowait()
+                    except Empty:
+                        pass
+                    try:
+                        q.put_nowait(msg)
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -612,7 +684,7 @@ class StudioRunManager:
                     run["error"] = str(exc)
                     if self._active_run_id == run_id:
                         self._active_run_id = None
-                self._broadcast(run, "error", {"run_id": run_id, "error": str(exc)})
+                self._broadcast(run, "run_error", {"run_id": run_id, "error": str(exc)})
 
         th = threading.Thread(target=worker, daemon=True)
         th.start()
@@ -626,6 +698,12 @@ class StudioRunManager:
                 return {"cancelled": False, "run_id": target_id}
             run["cancel_event"].set()
             return {"cancelled": True, "run_id": target_id}
+
+    def cancel_all(self):
+        with self._lock:
+            for run in self._runs.values():
+                if run.get("status") == "running" and run.get("cancel_event") is not None:
+                    run["cancel_event"].set()
 
     def subscribe_and_snapshot(self, run_id=None):
         with self._lock:
@@ -896,54 +974,66 @@ def make_handler(app_ctx):
             pass
 
         def _validate_request_origin(self, require_same_origin=False):
+            allow_lan = bool(app_ctx.get("allow_lan", False))
+            expected_port = app_ctx.get("bind_port")
+            bind_host = app_ctx.get("bind_host")
+            early_close = self.command in ("POST", "PUT", "DELETE")
+
             host_hdr = self.headers.get("Host")
-            if host_hdr is not None and not _is_loopback_host(host_hdr):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host header."})
+            if not host_hdr or not _is_allowed_host_port(
+                host_hdr, expected_port=expected_port, allow_lan=allow_lan, bind_host=bind_host
+            ):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden host header."}, close_connection=early_close)
                 return False
             if not require_same_origin:
                 return True
 
             sec_fetch = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
             if sec_fetch == "cross-site":
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-site request blocked."})
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-site request blocked."}, close_connection=early_close)
                 return False
+
+            def _origin_matches(raw_url):
+                try:
+                    p = urllib.parse.urlparse(raw_url.strip())
+                    if p.scheme.lower() not in ("http", "https") or not p.hostname:
+                        return False
+                    eff_port = p.port if p.port is not None else (443 if p.scheme.lower() == "https" else 80)
+                    netloc_check = f"{p.hostname}:{eff_port}"
+                    return _is_allowed_host_port(
+                        netloc_check, expected_port=expected_port, allow_lan=allow_lan, bind_host=bind_host
+                    )
+                except Exception:
+                    return False
 
             origin = self.headers.get("Origin")
             if origin is not None:
-                try:
-                    po = urllib.parse.urlparse(origin.strip())
-                    o_host = (po.hostname or "").strip().lower()
-                    if po.scheme.lower() not in ("http", "https") or o_host not in _LOOPBACK_HOSTS:
-                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request blocked."})
-                        return False
-                except Exception:
-                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request blocked."})
+                if not _origin_matches(origin):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin request blocked."}, close_connection=early_close)
                     return False
             else:
                 referer = self.headers.get("Referer")
-                if referer is not None:
-                    try:
-                        pr = urllib.parse.urlparse(referer.strip())
-                        r_host = (pr.hostname or "").strip().lower()
-                        if pr.scheme.lower() not in ("http", "https") or r_host not in _LOOPBACK_HOSTS:
-                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin referer blocked."})
-                            return False
-                    except Exception:
-                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin referer blocked."})
-                        return False
+                if referer is not None and not _origin_matches(referer):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin referer blocked."}, close_connection=early_close)
+                    return False
             return True
 
         def _send_security_headers(self):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Content-Security-Policy", _CSP_HEADER)
 
-        def _send_json(self, status_code, payload):
+        def _send_json(self, status_code, payload, close_connection=False):
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if close_connection:
+                self.close_connection = True
             self.send_response(status_code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if close_connection:
+                self.send_header("Connection", "close")
             self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
@@ -1007,10 +1097,12 @@ def make_handler(app_ctx):
 
         def _handle_sse_stream(self):
             jm = app_ctx["job_manager"]
+            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self._send_security_headers()
             self.end_headers()
 
             q = jm.subscribe()
@@ -1041,10 +1133,12 @@ def make_handler(app_ctx):
             if not run or not snap:
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Studio generation run not found."})
 
+            self.close_connection = True
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
+            self._send_security_headers()
             self.end_headers()
 
             try:
@@ -1064,7 +1158,7 @@ def make_handler(app_ctx):
                     self.wfile.flush()
                     return
                 if status == "error":
-                    term = f"event: error\ndata: {json.dumps({'run_id': snap['run_id'], 'error': snap.get('error') or 'Unknown error.'}, ensure_ascii=False)}\n\n".encode("utf-8")
+                    term = f"event: run_error\ndata: {json.dumps({'run_id': snap['run_id'], 'error': snap.get('error') or 'Unknown error.'}, ensure_ascii=False)}\n\n".encode("utf-8")
                     self.wfile.write(term)
                     self.wfile.flush()
                     return
@@ -1076,7 +1170,7 @@ def make_handler(app_ctx):
                         frame = f"event: {ev}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n".encode("utf-8")
                         self.wfile.write(frame)
                         self.wfile.flush()
-                        if ev in ("complete", "cancelled", "error"):
+                        if ev in ("complete", "cancelled", "run_error"):
                             break
                     except Empty:
                         self.wfile.write(b": keepalive\n\n")
@@ -1111,23 +1205,6 @@ def make_handler(app_ctx):
 
                 if path == "/api/status":
                     return self._send_json(HTTPStatus.OK, build_status_payload(app_ctx))
-
-                if path == "/api/spotify/now-playing":
-                    try:
-                        ws = app_ctx["warm_session"]
-                        sp = ws._ensure_spotify()
-                        track = get_currently_playing_track(sp)
-                        return self._send_json(HTTPStatus.OK, {"playing": bool(track), "track": track})
-                    except Exception as exc:
-                        err_l = str(exc).lower()
-                        status = HTTPStatus.FORBIDDEN if ("403" in err_l or "scope" in err_l) else HTTPStatus.BAD_REQUEST
-                        return self._send_json(
-                            status,
-                            {
-                                "error": f"Spotify playback unavailable: {exc}. "
-                                "Re-run Stage 1 Sync in Dashboard to refresh Spotify permissions."
-                            },
-                        )
 
                 if path == "/api/spotify/playlists":
                     limit = _parse_int_param(qs, "limit", 50, 1, 200)
@@ -1168,21 +1245,6 @@ def make_handler(app_ctx):
                         return self._send_json(
                             HTTPStatus.BAD_REQUEST,
                             {"error": f"Could not load YouTube Music playlists: {exc}"},
-                        )
-
-                if path == "/api/spotify/queue":
-                    try:
-                        q_state = app_ctx["warm_session"].get_playback_queue()
-                        return self._send_json(HTTPStatus.OK, q_state)
-                    except Exception as exc:
-                        err_l = str(exc).lower()
-                        status = HTTPStatus.FORBIDDEN if ("403" in err_l or "scope" in err_l) else HTTPStatus.BAD_REQUEST
-                        return self._send_json(
-                            status,
-                            {
-                                "error": f"Could not read Spotify playback queue: {exc}. "
-                                "Ensure Spotify Premium is active and re-run Stage 1 Sync for scopes."
-                            },
                         )
 
                 if path == "/api/library/search":
@@ -1252,16 +1314,6 @@ def make_handler(app_ctx):
                         },
                     )
 
-                if path == "/api/session/exclusions":
-                    ws = app_ctx["warm_session"]
-                    return self._send_json(
-                        HTTPStatus.OK,
-                        {
-                            "avoid_artists": list(ws.session_avoid_artists),
-                            "avoid_genres": list(ws.session_avoid_genres),
-                        },
-                    )
-
                 if path == "/api/jobs/stream":
                     return self._handle_sse_stream()
 
@@ -1270,9 +1322,6 @@ def make_handler(app_ctx):
 
                 if path == "/api/studio/chat":
                     return self._send_json(HTTPStatus.OK, app_ctx["warm_session"].get_chat_state())
-
-                if path == "/api/jobs/snapshot":
-                    return self._send_json(HTTPStatus.OK, app_ctx["job_manager"].get_snapshot())
 
                 if path == "/api/jobs/logs":
                     logs_dir = getattr(config, "LOGS_DIR", os.path.join(app_ctx["base_dir"], "logs"))
@@ -1283,8 +1332,16 @@ def make_handler(app_ctx):
                         target = os.path.join(logs_dir, req_file)
                         if not os.path.isfile(target):
                             return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Log file not found."})
-                        with open(target, "r", encoding="utf-8", errors="replace") as f:
-                            content = f.read()
+                        fsize = os.path.getsize(target)
+                        with open(target, "rb") as f:
+                            truncated = False
+                            if fsize > MAX_LOG_READ_BYTES:
+                                f.seek(fsize - MAX_LOG_READ_BYTES)
+                                truncated = True
+                            raw_log = f.read()
+                        content = raw_log.decode("utf-8", errors="replace")
+                        if truncated:
+                            content = f"[Showing last {MAX_LOG_READ_BYTES // 1024} KB of {fsize // 1024} KB log]\n" + content
                         return self._send_json(HTTPStatus.OK, {"file": req_file, "content": content})
 
                     files = []
@@ -1304,23 +1361,29 @@ def make_handler(app_ctx):
                 if path == "/api/preview-audio":
                     import deezer_audio_client as dz
 
-                    title = (qs.get("title") or [""])[0].strip()
-                    artist = (qs.get("artist") or [""])[0].strip()
+                    title = (qs.get("title") or [""])[0].strip()[:200]
+                    artist = (qs.get("artist") or [""])[0].strip()[:200]
                     if not title:
                         return self._send_json(HTTPStatus.OK, {"found": False})
 
                     fp = get_track_fingerprint(title, artist)
-                    dz_cache = dz.load_deezer_cache()
-                    entry = dz_cache.get(fp)
-                    dirty = False
+                    dz_lock = get_file_lock(dz.DEEZER_CACHE_PATH)
+                    with dz_lock:
+                        dz_cache = dz.load_deezer_cache()
+                        entry = dz_cache.get(fp)
+
+                    dirty_entry = None
                     if not isinstance(entry, dict) or (not entry.get("found") and entry.get("v") != 2):
                         entry = dz.search_deezer_track(title, artist, cache=None)
-                        dz_cache[fp] = entry
-                        dirty = True
+                        if isinstance(entry, dict) and not entry.get("transient_error"):
+                            dirty_entry = entry
 
-                    if not entry.get("found"):
-                        if dirty:
-                            dz.save_deezer_cache(dz_cache)
+                    if not isinstance(entry, dict) or not entry.get("found"):
+                        if dirty_entry is not None:
+                            with dz_lock:
+                                latest = dz.load_deezer_cache()
+                                latest[fp] = dirty_entry
+                                dz.save_deezer_cache(latest)
                         return self._send_json(HTTPStatus.OK, {"found": False})
 
                     preview_url = entry.get("preview_url") or ""
@@ -1330,11 +1393,13 @@ def make_handler(app_ctx):
                         fresh = dz.refresh_deezer_preview_url(entry.get("deezer_id"))
                         if fresh:
                             preview_url = fresh
-                            dz_cache[fp] = dict(entry, preview_url=fresh)
-                            dirty = True
+                            dirty_entry = dict(entry, preview_url=fresh)
 
-                    if dirty:
-                        dz.save_deezer_cache(dz_cache)
+                    if dirty_entry is not None:
+                        with dz_lock:
+                            latest = dz.load_deezer_cache()
+                            latest[fp] = dirty_entry
+                            dz.save_deezer_cache(latest)
 
                     return self._send_json(
                         HTTPStatus.OK,
@@ -1421,13 +1486,14 @@ def make_handler(app_ctx):
                 try:
                     length = int(self.headers.get("Content-Length", "0") or 0)
                 except ValueError:
-                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header."})
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header."}, close_connection=True)
                 if length <= 0:
-                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty upload body."})
+                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Empty upload body."}, close_connection=True)
                 if length > MAX_HISTORY_UPLOAD_BYTES:
                     return self._send_json(
                         getattr(HTTPStatus, "CONTENT_TOO_LARGE", 413),
                         {"error": f"Upload exceeds {MAX_HISTORY_UPLOAD_BYTES // (1024 * 1024)} MB limit."},
+                        close_connection=True,
                     )
                 try:
                     raw_bytes = self.rfile.read(length)
@@ -1443,9 +1509,9 @@ def make_handler(app_ctx):
             try:
                 body = self._read_json_body()
             except ValueError as exc:
-                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, close_connection=True)
             except Exception:
-                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."})
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON body."}, close_connection=True)
 
             try:
                 if path == "/api/session/exclusions":
@@ -1498,6 +1564,7 @@ def make_handler(app_ctx):
                         ws._vectors_sig = None
                         ws.last_playlist = None
                         ws.last_candidates = []
+                        ws.chat_session.reset()
                     with app_ctx.setdefault("_status_cache_lock", threading.Lock()):
                         app_ctx.setdefault("_status_file_cache", {}).clear()
                     return self._send_json(
@@ -1584,14 +1651,6 @@ def make_handler(app_ctx):
                     )
                     return self._send_json(HTTPStatus.OK, res)
 
-                if path == "/api/studio/refine":
-                    ws = app_ctx["warm_session"]
-                    res = ws.refine_playlist(
-                        instruction=body.get("instruction") or "",
-                        fast=bool(body.get("fast", False)),
-                    )
-                    return self._send_json(HTTPStatus.OK, res)
-
                 if path == "/api/studio/edit":
                     ws = app_ctx["warm_session"]
                     updated_pl = ws.update_current_playlist(
@@ -1621,7 +1680,9 @@ def make_handler(app_ctx):
                 if path == "/api/ytmusic/auth/browser":
                     headers_raw = body.get("headers") or ""
                     res = ytmusic_client.save_ytm_browser_headers(headers_raw)
-                    app_ctx["warm_session"].ytm = None
+                    ws = app_ctx["warm_session"]
+                    with ws._lock:
+                        ws.ytm = None
                     return self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "auth": ytmusic_client.get_ytm_auth_status(), **res},
@@ -1647,23 +1708,21 @@ def make_handler(app_ctx):
                         client_id=client_id or None,
                         client_secret=client_secret or None,
                     )
-                    app_ctx["warm_session"].ytm = None
+                    ws = app_ctx["warm_session"]
+                    with ws._lock:
+                        ws.ytm = None
                     return self._send_json(
                         HTTPStatus.OK,
                         {"ok": True, "auth": ytmusic_client.get_ytm_auth_status(), **res},
                     )
 
-                if path == "/api/ytmusic/rate":
-                    vid = extract_ytm_video_id(body.get("video_id"))
-                    if not vid:
-                        raise ValueError("Invalid YouTube Music video_id.")
-                    rating = str(body.get("rating") or "LIKE").strip().upper()
-                    if rating not in ("LIKE", "DISLIKE", "INDIFFERENT"):
-                        raise ValueError("rating must be LIKE, DISLIKE, or INDIFFERENT.")
+                if path == "/api/playlists/archive/activate":
+                    pid = str(body.get("playlist_id") or "").strip()
+                    if not _ARCHIVE_ID_RE.match(pid):
+                        raise ValueError("Invalid playlist_id.")
                     ws = app_ctx["warm_session"]
-                    ytm = ws._ensure_ytmusic()
-                    res = ytmusic_client.rate_ytm_song(ytm, vid, rating=rating)
-                    return self._send_json(HTTPStatus.OK, res)
+                    payload = ws.activate_archived_playlist(pid)
+                    return self._send_json(HTTPStatus.OK, {"playlist": payload})
 
                 if path.startswith("/api/playlists/") and path.endswith("/export-spotify"):
                     pid = path[len("/api/playlists/") : -len("/export-spotify")]
@@ -1919,8 +1978,9 @@ def make_handler(app_ctx):
                 if path == "/api/analytics/forgotten-favorites":
                     ws = app_ctx["warm_session"]
                     use_ex = body.get("use_session_exclusions", True)
-                    avoid_art = ws.session_avoid_artists if use_ex else []
-                    avoid_gen = ws.session_avoid_genres if use_ex else []
+                    with ws._lock:
+                        avoid_art = list(ws.session_avoid_artists) if use_ex else []
+                        avoid_gen = list(ws.session_avoid_genres) if use_ex else []
                     tracks = find_forgotten_favorites(
                         min_plays=int(body.get("min_plays", 5) or 5),
                         dormant_days=int(body.get("dormant_days", 180) or 180),
@@ -1940,11 +2000,17 @@ def make_handler(app_ctx):
                             "flow_mode": flow,
                             "avoid_artists": avoid_art,
                             "avoid_genres": avoid_gen,
+                            "chat_history": [],
+                            "locked_ids": [],
+                            "locked_keys": [],
                             "tracks": tracks,
                         }
                         saved_payload["id"] = save_playlist_to_archive(saved_payload)
                         atomic_write_json(LAST_PL_PATH, saved_payload, indent=2)
-                        ws.last_playlist = saved_payload
+                        with ws._lock:
+                            ws.chat_session.reset()
+                            ws.last_candidates = []
+                            ws.last_playlist = saved_payload
                     return self._send_json(HTTPStatus.OK, {"tracks": tracks, "playlist": saved_payload})
 
                 if path == "/api/llm/probe-ollama":
@@ -1953,10 +2019,13 @@ def make_handler(app_ctx):
 
                 if path == "/api/llm/test":
                     prefs = get_effective_preferences()
+                    req_backend = str(body.get("backend") or body.get("llm_backend") or prefs.get("llm_backend") or "openvino").strip().lower()
+                    if req_backend not in ALL_LLM_BACKENDS:
+                        raise ValueError(f"Unsupported LLM backend: {req_backend}")
                     raw_key = str(body.get("api_key") or "").strip()
                     clean_key = None if (not raw_key or "..." in raw_key or raw_key.lower() == "set") else raw_key
                     res = test_llm_connection(
-                        backend=body.get("backend") or body.get("llm_backend") or prefs.get("llm_backend"),
+                        backend=req_backend,
                         cloud_model=body.get("cloud_model") if "cloud_model" in body else prefs.get("cloud_model"),
                         api_key=clean_key,
                         ollama_url=body.get("ollama_url") or prefs.get("ollama_url"),
@@ -1991,7 +2060,9 @@ def make_handler(app_ctx):
                         app_ctx["warm_session"].unload_llm()
                     if clean_cid:
                         atomic_write_text(os.path.join(app_ctx["base_dir"], ".spotify_client_id"), clean_cid + "\n")
-                        app_ctx["warm_session"].sp = None
+                        ws = app_ctx["warm_session"]
+                        with ws._lock:
+                            ws.sp = None
                     if body.get("sync_session", True):
                         app_ctx["warm_session"].set_session_exclusions(
                             avoid_artists=updated["avoid_artists"],
@@ -2010,7 +2081,7 @@ def make_handler(app_ctx):
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint."})
             except FileNotFoundError as exc:
                 return self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
-            except (ValueError, IndexError) as exc:
+            except (ValueError, TypeError, IndexError) as exc:
                 return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
@@ -2018,38 +2089,47 @@ def make_handler(app_ctx):
         def do_DELETE(self):
             if not self._validate_request_origin(require_same_origin=True):
                 return
-            parsed = urllib.parse.urlparse(self.path)
-            path = parsed.path
-            if path.startswith("/api/playlists/"):
-                pid = path[len("/api/playlists/") :]
-                if not _ARCHIVE_ID_RE.match(pid):
-                    return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid playlist ID."})
-                deleted = delete_archived_playlist(pid)
-                if not deleted:
-                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Playlist not found."})
-                return self._send_json(HTTPStatus.OK, {"deleted": True, "id": pid})
+            try:
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                if path.startswith("/api/playlists/"):
+                    pid = path[len("/api/playlists/") :]
+                    if not _ARCHIVE_ID_RE.match(pid):
+                        return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid playlist ID."})
+                    deleted = delete_archived_playlist(pid)
+                    if not deleted:
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Playlist not found."})
+                    return self._send_json(HTTPStatus.OK, {"deleted": True, "id": pid})
 
-            if path.startswith("/api/presets/"):
-                preset_name = urllib.parse.unquote(path[len("/api/presets/") :]).strip()
-                prefs = get_effective_preferences()
-                presets = dict(prefs.get("presets") or {})
-                if preset_name not in presets:
-                    return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Preset not found."})
-                presets.pop(preset_name, None)
-                updated_prefs = save_user_preferences({"presets": presets})
-                return self._send_json(
-                    HTTPStatus.OK,
-                    {"deleted": True, "name": preset_name, "presets": updated_prefs["presets"]},
-                )
+                if path.startswith("/api/presets/"):
+                    preset_name = urllib.parse.unquote(path[len("/api/presets/") :]).strip()
+                    prefs = get_effective_preferences()
+                    presets = dict(prefs.get("presets") or {})
+                    if preset_name not in presets:
+                        return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Preset not found."})
+                    presets.pop(preset_name, None)
+                    updated_prefs = save_user_preferences({"presets": presets})
+                    return self._send_json(
+                        HTTPStatus.OK,
+                        {"deleted": True, "name": preset_name, "presets": updated_prefs["presets"]},
+                    )
 
-            return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint."})
+                return self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown endpoint."})
+            except ValueError as exc:
+                return self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     return SpotMusHandler
 
 
-def create_server(host=None, port=None):
-    bind_host = host or getattr(config, "WEB_HOST", "127.0.0.1")
+def create_server(host=None, port=None, allow_lan=False):
+    bind_host = str(host or getattr(config, "WEB_HOST", "127.0.0.1")).strip()
     bind_port = int(port if port is not None else getattr(config, "WEB_PORT", 8765))
+    if bind_host.lower() not in _LOOPBACK_HOSTS and not allow_lan:
+        raise ValueError(
+            f"Refusing to bind non-loopback address '{bind_host}' without allow_lan=True (--allow-lan)."
+        )
 
     ws = WarmDiscoverySession()
     app_ctx = {
@@ -2058,6 +2138,9 @@ def create_server(host=None, port=None):
         "warm_session": ws,
         "studio_runs": StudioRunManager(ws),
         "stop_event": threading.Event(),
+        "bind_host": bind_host,
+        "bind_port": bind_port,
+        "allow_lan": bool(allow_lan),
     }
 
     class ReusableThreadingServer(ThreadingHTTPServer):
@@ -2065,6 +2148,7 @@ def create_server(host=None, port=None):
         daemon_threads = True
 
     server = ReusableThreadingServer((bind_host, bind_port), make_handler(app_ctx))
+    app_ctx["bind_port"] = server.server_address[1]
     return server, app_ctx
 
 
@@ -2073,16 +2157,25 @@ def main():
     parser = argparse.ArgumentParser(description="Music Taste Analyzer - Local Web Studio")
     parser.add_argument("--host", default=getattr(config, "WEB_HOST", "127.0.0.1"), help="Bind address (default 127.0.0.1)")
     parser.add_argument("--port", type=int, default=getattr(config, "WEB_PORT", 8765), help="Port (default 8765)")
+    parser.add_argument("--allow-lan", action="store_true", help="Explicitly allow binding to a non-loopback LAN address (use only on trusted networks)")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open the web browser")
     args = parser.parse_args()
 
-    server, app_ctx = create_server(host=args.host, port=args.port)
+    try:
+        server, app_ctx = create_server(host=args.host, port=args.port, allow_lan=args.allow_lan)
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        sys.exit(1)
+
     actual_port = server.server_address[1]
-    url = f"http://{args.host}:{actual_port}"
+    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "::") else args.host
+    url = f"http://{display_host}:{actual_port}"
 
     print("==================================================")
     print(" 🌌 Music Taste Analyzer - Local Web Studio")
     print("==================================================")
+    if args.host.lower() not in _LOOPBACK_HOSTS:
+        print(" ⚠️  WARNING: --allow-lan is enabled. This unauthenticated studio is exposed on your network!")
     print(f" 🚀 Studio URL : {url}")
     print(" ⌨️  Press Ctrl+C to shut down cleanly.")
 
@@ -2096,6 +2189,7 @@ def main():
     finally:
         app_ctx["stop_event"].set()
         app_ctx["job_manager"].cancel_job()
+        app_ctx["studio_runs"].cancel_all()
         server.shutdown()
         server.server_close()
 

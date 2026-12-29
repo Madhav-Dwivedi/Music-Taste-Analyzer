@@ -10,16 +10,21 @@
     <link rel="stylesheet" href="/styles.css" />
     <script>
         (function () {
-            function loadScript(src, onErr) {
+            function loadScript(src, onErr, opts) {
                 var s = document.createElement("script");
                 s.src = src;
                 s.async = true;
+                if (opts && opts.crossOrigin) s.crossOrigin = opts.crossOrigin;
+                if (opts && opts.referrerPolicy) s.referrerPolicy = opts.referrerPolicy;
                 s.onload = function () { window.dispatchEvent(new Event("plotly-ready")); };
                 if (onErr) s.onerror = onErr;
                 document.head.appendChild(s);
             }
             loadScript("/vendor/plotly.min.js", function () {
-                loadScript("https://cdn.plot.ly/plotly-2.27.0.min.js");
+                loadScript("https://cdn.plot.ly/plotly-2.27.0.min.js", null, {
+                    crossOrigin: "anonymous",
+                    referrerPolicy: "no-referrer"
+                });
             });
         })();
     </script>
@@ -349,7 +354,6 @@
                                 <div id="studioProgressBar" class="progress-bar-fill" style="width:0%;"></div>
                             </div>
                             <div id="studioProgressDetail" class="muted mt-8">Preparing request</div>
-                        </div>
                         </div>
                     </div>
 
@@ -867,12 +871,9 @@
                     </div>
 
                     <div id="cloudLlmConfigBox" class="cloud-box mt-16" style="display:none;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-                            <div>
-                                <h3 id="cloudProviderTitle">Cloud API provider</h3>
-                                <p class="muted">Keys are stored locally in <code>.llm_keys.json</code> or read from environment variables.</p>
-                            </div>
-                            <button class="btn btn-sm" id="btnTestLlm" type="button">Test connection</button>
+                        <div>
+                            <h3 id="cloudProviderTitle">Cloud API provider</h3>
+                            <p class="muted">Keys are stored locally in <code>.llm_keys.json</code> or read from environment variables.</p>
                         </div>
                         <div class="two-col mt-12">
                             <div class="field-group">
@@ -881,11 +882,18 @@
                             </div>
                             <div class="field-group">
                                 <label for="prefCloudApiKey">API key (<span id="prefCloudKeyMask">Not set</span>)</label>
-                                <input id="prefCloudApiKey" type="password" autocomplete="off" placeholder="Paste API key to update or leave blank" />
+                                <div class="chip-input-row">
+                                    <input id="prefCloudApiKey" type="password" autocomplete="off" placeholder="Paste API key to update or leave blank" />
+                                    <button class="btn btn-sm btn-danger" id="btnClearCloudKey" type="button" title="Remove stored API key for this provider">Clear key</button>
+                                </div>
                             </div>
                         </div>
                         <div id="cloudModelChips" class="preset-row mt-12"></div>
-                        <div id="llmTestStatus" class="muted mt-8"></div>
+                    </div>
+
+                    <div class="btn-row mt-16" style="align-items:center;">
+                        <button class="btn btn-sm" id="btnTestLlm" type="button">Test connection</button>
+                        <span id="llmTestStatus" class="muted"></span>
                     </div>
 
                     <div class="two-col mt-16">
@@ -1077,7 +1085,7 @@
                 <button class="btn btn-xs" id="btnCollapseConsole" type="button">Toggle</button>
             </div>
         </div>
-        <pre class="console-output" id="consoleOutput">Waiting for pipeline activity</pre>
+        <pre class="console-output" id="consoleOutput">Waiting for pipeline activity...</pre>
     </section>
 
     <!-- EMBEDDED TRACK PREVIEW DOCK -->

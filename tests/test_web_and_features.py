@@ -516,13 +516,13 @@ class TestNewStudioUpgrades(unittest.TestCase):
                     "playlist_description": "Desc",
                     "flow_mode": "mmr",
                     "tracks": [
-                        {"id": "1", "name": "Keep Song", "artist": "Good Art", "bpm": 120.0, "energy": 0.6, "source": "Local Library"},
-                        {"id": "2", "name": "Drop Song", "artist": "Drake", "bpm": 100.0, "energy": 0.4, "source": "Local Library"},
-                        {"id": "3", "name": "Move Song", "artist": "Other Art", "bpm": 135.0, "energy": 0.9, "source": "Spotify Discovery"},
+                        {"id": "1111111111111111111111", "name": "Keep Song", "artist": "Good Art", "bpm": 120.0, "energy": 0.6, "source": "Local Library"},
+                        {"id": "2222222222222222222222", "name": "Drop Song", "artist": "Drake", "bpm": 100.0, "energy": 0.4, "source": "Local Library"},
+                        {"id": "3333333333333333333333", "name": "Move Song", "artist": "Other Art", "bpm": 135.0, "energy": 0.9, "source": "Spotify Discovery"},
                     ],
                 }
                 ws.last_candidates = [
-                    {"id": "4", "name": "Fast Replacement", "artist": "Synth Art", "bpm": 142.0, "energy": 0.92, "source": "Spotify Discovery"}
+                    {"id": "4444444444444444444444", "name": "Fast Replacement", "artist": "Synth Art", "bpm": 142.0, "energy": 0.92, "source": "Spotify Discovery"}
                 ]
 
                 edited = ws.update_current_playlist(
@@ -532,19 +532,25 @@ class TestNewStudioUpgrades(unittest.TestCase):
                 )
                 self.assertEqual(edited["playlist_name"], "Renamed Mix")
                 self.assertEqual(edited["playlist_description"], "Updated Desc")
-                self.assertEqual([t["id"] for t in edited["tracks"]], ["3", "1", "2"])
+                self.assertEqual(
+                    [t["id"] for t in edited["tracks"]],
+                    ["3333333333333333333333", "1111111111111111111111", "2222222222222222222222"],
+                )
 
                 removed_pl = ws.update_current_playlist(remove_indices=[2])
-                self.assertEqual([t["id"] for t in removed_pl["tracks"]], ["3", "1"])
+                self.assertEqual(
+                    [t["id"] for t in removed_pl["tracks"]],
+                    ["3333333333333333333333", "1111111111111111111111"],
+                )
 
                 # Put track #2 (Drake) back so refine_playlist tests removal + pool refill
                 ws.last_playlist["tracks"].append(
-                    {"id": "2", "name": "Drop Song", "artist": "Drake", "bpm": 100.0, "energy": 0.4, "source": "Local Library"}
+                    {"id": "2222222222222222222222", "name": "Drop Song", "artist": "Drake", "bpm": 100.0, "energy": 0.4, "source": "Local Library"}
                 )
                 refined = ws.refine_playlist("remove Drake, make it faster")
                 ref_ids = [t["id"] for t in refined["playlist"]["tracks"]]
-                self.assertNotIn("2", ref_ids)
-                self.assertIn("4", ref_ids)
+                self.assertNotIn("2222222222222222222222", ref_ids)
+                self.assertIn("4444444444444444444444", ref_ids)
                 self.assertIn("Drake", refined["playlist"]["avoid_artists"])
 
                 mock_sp = MagicMock()
@@ -724,7 +730,7 @@ class TestWebServerIntegration(unittest.TestCase):
         self.assertEqual(st_d, 200)
         self.assertIn("python_version", json.loads(doc_raw))
 
-        # Session exclusions POST & GET
+        # Session exclusions POST (read back via /api/status)
         st_ex, _, ex_raw = self._req(
             "/api/session/exclusions",
             method="POST",
@@ -735,8 +741,8 @@ class TestWebServerIntegration(unittest.TestCase):
         self.assertEqual(ex_obj["avoid_artists"], ["Drake"])
         self.assertEqual(ex_obj["avoid_genres"], ["country"])
 
-        _, _, ex_get = self._req("/api/session/exclusions")
-        self.assertEqual(json.loads(ex_get)["avoid_artists"], ["Drake"])
+        _, _, st_after = self._req("/api/status")
+        self.assertEqual(json.loads(st_after)["studio"]["session_avoid_artists"], ["Drake"])
 
         # Preferences round-trip
         _, _, prefs_get = self._req("/api/preferences")
@@ -1144,10 +1150,6 @@ class TestSpotifyAndReccoBeatsCompliance(unittest.TestCase):
                         req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=hdrs, method=method)
                         with urllib.request.urlopen(req, timeout=5) as resp:
                             return resp.status, json.loads(resp.read().decode("utf-8"))
-
-                    st_q, q_body = call("/api/spotify/queue")
-                    self.assertEqual(st_q, 200)
-                    self.assertEqual(q_body["queue"], [])
 
                     st_sq, sq_body = call("/api/studio/queue", method="POST", body={"max_items": 5})
                     self.assertEqual(st_sq, 200)
@@ -1811,7 +1813,8 @@ class TestTieredLLMAndTasteCurator(unittest.TestCase):
                 avoid_artists=["Drake"],
                 taste_context="Top Weighted Artists: Kavinsky, M83",
             )
-            self.assertIn("Kavinsky, M83", seen_calls[0][0])
+            self.assertIn("Kavinsky, M83", seen_calls[0][1])
+            self.assertNotIn("Kavinsky, M83", seen_calls[0][0])
             self.assertEqual(len(parsed["recommended_tracks"]), 1)
             self.assertEqual(parsed["recommended_tracks"][0]["name"], "Nightcall")
 
@@ -1823,8 +1826,8 @@ class TestTieredLLMAndTasteCurator(unittest.TestCase):
                 client, "late night synth drive", cands, target_size=2, taste_context="Platform: unified"
             )
             self.assertEqual(vc["selected_indices"], [1, 0])
-            self.assertIn("124BPM", seen_calls[1][0])
-            self.assertIn("Platform: unified", seen_calls[1][0])
+            self.assertIn("124BPM", seen_calls[1][1])
+            self.assertIn("Platform: unified", seen_calls[1][1])
 
     def test_warm_session_taste_context_and_llm_pick_resolution(self):
         try:
