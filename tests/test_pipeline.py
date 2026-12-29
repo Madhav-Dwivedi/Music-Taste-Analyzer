@@ -509,10 +509,11 @@ class TestClustererAndVisualizer(unittest.TestCase):
             penalized_artists=penalties,
             now=now,
         )
-        # Short term (0.15 + 15 + 5*12 = 75.15) * (1 + 0.4*1 = 1.4)
-        self.assertAlmostEqual(weights[0], 75.15 * 1.4, places=3)
+        # Short term (0.03 + 15 + 5*12 = 75.03) * (1 + 0.4*1 = 1.4)
+        self.assertAlmostEqual(weights[0], 75.03 * 1.4, places=3)
         # Old track not penalized because "Infamous" != "NF"
-        self.assertGreater(weights[1], 0.14)
+        self.assertGreater(weights[1], 0.029)
+        self.assertLess(weights[1], 0.05)
 
     def test_vibe_label_uniqueness_and_distinct_second_artist(self):
         used_labels = set()

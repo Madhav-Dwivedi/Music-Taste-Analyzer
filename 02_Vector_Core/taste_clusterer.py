@@ -6,24 +6,25 @@ import sys
 from datetime import datetime, timezone
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
+THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+for _p in (ROOT_DIR, THIS_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import config
-from utils import (
-    atomic_write_json,
-    configure_utf8_stdio,
-    get_effective_preferences,
+from core.io_utils import atomic_write_json, configure_utf8_stdio, load_json_safe
+from core.playlist_utils import (
+    _extract_artist_names_lower,
+    _extract_primary_artist,
     get_track_fingerprint,
     is_real_audio_features,
-    load_json_safe,
     load_merged_music_profile,
-    load_user_preferences,
     matches_avoided_artist,
     matches_avoided_genre,
     normalize_avoid_list,
     parse_spotify_timestamp,
 )
+from core.preferences import _sanitize_llm_url, get_effective_preferences, load_user_preferences
 
 
 def load_extended_history(profile, stage1_dir=None):
@@ -80,7 +81,8 @@ def filter_excluded_tracks(track_ids, metadata, avoid_artists=None, avoid_genres
     for idx, raw_tid in enumerate(track_ids):
         tid = str(raw_tid)
         info = metadata.get(tid, {})
-        if matches_avoided_artist(info.get("artists", ""), norm_artists) or matches_avoided_genre(
+        artist_src = info.get("artist_list") or info.get("artists", "")
+        if matches_avoided_artist(artist_src, norm_artists) or matches_avoided_genre(
             info.get("genres", ""), norm_genres
         ):
             excluded_ids.add(tid)
@@ -108,11 +110,11 @@ def load_penalized_artists():
     return merged
 
 
-def apply_artist_penalties(artists_str, weight, penalized_artists):
-    """Apply exact (case-insensitive) artist weight multipliers without substring false positives."""
-    if not penalized_artists or not artists_str:
+def apply_artist_penalties(artists_value, weight, penalized_artists):
+    """Apply exact (case-insensitive) artist weight multipliers without substring or comma-name bugs."""
+    if not penalized_artists or not artists_value:
         return weight
-    track_artists = [a.strip().lower() for a in str(artists_str).split(",") if a.strip()]
+    track_artists = _extract_artist_names_lower(artists_value)
     adjusted = weight
     seen = set()
     for art in track_artists:
@@ -120,6 +122,35 @@ def apply_artist_penalties(artists_str, weight, penalized_artists):
             seen.add(art)
             adjusted *= penalized_artists[art]
     return adjusted
+
+
+def _collect_track_history(tid_str, meta, history_by_id, history_by_fp):
+    """Union stream timestamps and counts across ID, alt_ids, and normalized fingerprint."""
+    candidate_ids = [tid_str] + [str(a) for a in (meta.get("alt_ids") or [])]
+    timestamps = []
+    id_plays = 0
+    id_skips = 0
+    for cid in candidate_ids:
+        rec = history_by_id.get(cid)
+        if rec:
+            if rec.get("stream_timestamps"):
+                timestamps.extend(rec["stream_timestamps"])
+            id_plays += int(rec.get("play_count", 0) or 0)
+            id_skips += int(rec.get("skip_count", 0) or 0)
+
+    fp = get_track_fingerprint(meta.get("name", ""), meta.get("artist_list") or meta.get("artists", ""))
+    fp_rec = history_by_fp.get(fp)
+    fp_plays = 0
+    fp_skips = 0
+    if fp_rec:
+        if fp_rec.get("stream_timestamps"):
+            timestamps.extend(fp_rec["stream_timestamps"])
+        fp_plays = int(fp_rec.get("play_count", 0) or 0)
+        fp_skips = int(fp_rec.get("skip_count", 0) or 0)
+
+    matched_plays = max(id_plays, fp_plays)
+    matched_skips = max(id_skips, fp_skips)
+    return set(timestamps), matched_plays, matched_skips
 
 
 def compute_recency_weights(
@@ -136,89 +167,88 @@ def compute_recency_weights(
     era_start=None,
     era_end=None,
 ):
-    """Calculate recency-biased, time-decayed clustering weights for each vectorized track."""
+    """Calculate strongly recency-biased, time-decayed clustering weights for each vectorized track."""
     if half_life_days is None:
         half_life_days = float(getattr(config, "EXTENDED_HISTORY_HALF_LIFE_DAYS", 120.0))
-    now_dt = now or datetime.now(timezone.utc)
-    if era_end is not None and era_end < now_dt.year:
-        now_dt = datetime(int(era_end), 12, 31, 23, 59, 59, tzinfo=timezone.utc)
+    if era_start is not None and era_end is not None and int(era_start) > int(era_end):
+        raise ValueError(f"era_start ({era_start}) cannot exceed era_end ({era_end}).")
+
+    real_now = now or datetime.now(timezone.utc)
+    is_historical_era = era_end is not None and int(era_end) < real_now.year
+    now_dt = datetime(int(era_end), 12, 31, 23, 59, 59, tzinfo=timezone.utc) if is_historical_era else real_now
     history_by_id = history_by_id or {}
     history_by_fp = history_by_fp or {}
     penalized_artists = penalized_artists or {}
+    ln2_over_hl = math.log(2.0) / max(1.0, float(half_life_days))
 
     track_weights = {}
+    has_active_signal = {}
     id_to_canon = {}
     for raw_tid in track_ids:
         tid_str = str(raw_tid)
-        track_weights[tid_str] = 0.15
-        id_to_canon[tid_str] = tid_str
         meta = metadata.get(tid_str, {})
+        if is_historical_era:
+            base_w = 0.0
+        else:
+            base_w = 0.03
+            added_dt = parse_spotify_timestamp(meta.get("added_at"))
+            if added_dt is not None:
+                added_days = max(0.0, (now_dt - added_dt).total_seconds() / 86400.0)
+                base_w = max(0.02, 0.03 + 0.12 * math.exp(-ln2_over_hl * added_days))
+        track_weights[tid_str] = base_w
+        has_active_signal[tid_str] = False
+        id_to_canon[tid_str] = tid_str
         for alt_id in meta.get("alt_ids") or []:
             id_to_canon.setdefault(str(alt_id), tid_str)
 
-    tracks_section = (profile or {}).get("tracks") or {}
-    for range_name, boost in (("long_term", 1.5), ("medium_term", 5.0), ("short_term", 15.0)):
-        seen_in_range = set()
-        for t in tracks_section.get(range_name) or []:
+    # Skip live Spotify recency boosts when modeling a historical past era
+    if not is_historical_era:
+        tracks_section = (profile or {}).get("tracks") or {}
+        for range_name, boost in (("long_term", 1.2), ("medium_term", 5.0), ("short_term", 15.0)):
+            seen_in_range = set()
+            for t in tracks_section.get(range_name) or []:
+                if not isinstance(t, dict) or not t.get("id"):
+                    continue
+                canon = id_to_canon.get(str(t["id"]))
+                if canon and canon not in seen_in_range:
+                    seen_in_range.add(canon)
+                    track_weights[canon] += boost
+                    has_active_signal[canon] = True
+
+        seen_artist_top = set()
+        for t in (profile or {}).get("short_term_artists_top_tracks") or []:
             if not isinstance(t, dict) or not t.get("id"):
                 continue
             canon = id_to_canon.get(str(t["id"]))
-            if canon and canon not in seen_in_range:
-                seen_in_range.add(canon)
-                track_weights[canon] += boost
+            if canon and canon not in seen_artist_top:
+                seen_artist_top.add(canon)
+                track_weights[canon] += 4.0
+                has_active_signal[canon] = True
 
-    seen_artist_top = set()
-    for t in (profile or {}).get("short_term_artists_top_tracks") or []:
-        if not isinstance(t, dict) or not t.get("id"):
-            continue
-        canon = id_to_canon.get(str(t["id"]))
-        if canon and canon not in seen_artist_top:
-            seen_artist_top.add(canon)
-            track_weights[canon] += 15.0
+        recent_hits = {}
+        for item in (profile or {}).get("recently_played") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("track"), dict):
+                continue
+            raw_id = item["track"].get("id")
+            if not raw_id:
+                continue
+            canon = id_to_canon.get(str(raw_id))
+            if canon:
+                recent_hits[canon] = recent_hits.get(canon, 0) + 1
 
-    recent_hits = {}
-    for item in (profile or {}).get("recently_played") or []:
-        if not isinstance(item, dict) or not isinstance(item.get("track"), dict):
-            continue
-        raw_id = item["track"].get("id")
-        if not raw_id:
-            continue
-        canon = id_to_canon.get(str(raw_id))
-        if canon:
-            recent_hits[canon] = recent_hits.get(canon, 0) + 1
-
-    for canon, hits in recent_hits.items():
-        track_weights[canon] += min(hits, 5) * 12.0
+        for canon, hits in recent_hits.items():
+            track_weights[canon] += min(hits, 5) * 12.0
+            has_active_signal[canon] = True
 
     if history_by_id or history_by_fp:
-        ln2_over_hl = math.log(2.0) / max(1.0, float(half_life_days))
         for raw_tid in track_ids:
             tid_str = str(raw_tid)
             meta = metadata.get(tid_str, {})
-            candidate_ids = [tid_str] + [str(a) for a in (meta.get("alt_ids") or [])]
+            unique_timestamps, matched_plays, matched_skips = _collect_track_history(
+                tid_str, meta, history_by_id, history_by_fp
+            )
 
-            collected_timestamps = []
-            matched_plays = 0
-            matched_skips = 0
-            for cid in candidate_ids:
-                rec = history_by_id.get(cid)
-                if rec:
-                    if rec.get("stream_timestamps"):
-                        collected_timestamps.extend(rec["stream_timestamps"])
-                    matched_plays += int(rec.get("play_count", 0) or 0)
-                    matched_skips += int(rec.get("skip_count", 0) or 0)
-
-            if not collected_timestamps and matched_plays == 0 and matched_skips == 0:
-                fp = get_track_fingerprint(meta.get("name", ""), meta.get("artists", ""))
-                fp_rec = history_by_fp.get(fp)
-                if fp_rec:
-                    if fp_rec.get("stream_timestamps"):
-                        collected_timestamps.extend(fp_rec["stream_timestamps"])
-                    matched_plays += int(fp_rec.get("play_count", 0) or 0)
-                    matched_skips += int(fp_rec.get("skip_count", 0) or 0)
-
-            if collected_timestamps:
-                unique_timestamps = set(collected_timestamps)
+            if unique_timestamps:
                 decay_sum = 0.0
                 for ts_str in unique_timestamps:
                     stream_dt = parse_spotify_timestamp(ts_str)
@@ -233,7 +263,9 @@ def compute_recency_weights(
 
                 if decay_sum > 25.0:
                     decay_sum = 25.0 + 5.0 * math.log1p(decay_sum - 25.0)
-                track_weights[tid_str] += decay_sum
+                if decay_sum > 0.0:
+                    track_weights[tid_str] += decay_sum
+                    has_active_signal[tid_str] = True
 
             total_events = matched_plays + matched_skips
             if total_events > 0:
@@ -254,10 +286,13 @@ def compute_recency_weights(
             pl_count = len([p for p in str(pl_string).split(",") if p.strip()])
 
         if pl_count > 1:
-            track_weights[tid_str] *= 1.0 + 0.4 * min(pl_count - 1, 5)
+            if has_active_signal[tid_str]:
+                track_weights[tid_str] *= 1.0 + 0.4 * min(pl_count - 1, 5)
+            else:
+                track_weights[tid_str] *= min(1.4, 1.0 + 0.1 * min(pl_count - 1, 4))
 
         track_weights[tid_str] = apply_artist_penalties(
-            meta.get("artists", ""),
+            meta.get("artist_list") or meta.get("artists", ""),
             track_weights[tid_str],
             penalized_artists,
         )
@@ -265,55 +300,12 @@ def compute_recency_weights(
     return [track_weights[str(tid)] for tid in track_ids]
 
 
-def choose_optimal_k(embeddings, weights, min_k=3, max_k=7):
-    """Adaptively choose number of clusters using silhouette score while avoiding empty clusters."""
-    import numpy as np
-    from sklearn.cluster import KMeans
-    from sklearn.metrics import silhouette_score
-
-    n_samples = len(embeddings)
-    if n_samples <= 1:
-        return 1
-    if n_samples < 15:
-        return max(1, min(min_k, n_samples))
-
-    k_low = max(2, min(min_k, n_samples - 1))
-    k_high = max(k_low, min(max_k, n_samples - 1))
-    if k_low == k_high:
-        return k_low
-
-    if n_samples > 1000:
-        rng = np.random.RandomState(42)
-        sample_idx = rng.choice(n_samples, size=1000, replace=False)
-    else:
-        sample_idx = np.arange(n_samples)
-
-    best_k = k_low
-    best_score = -2.0
-
-    for k in range(k_low, k_high + 1):
-        km = KMeans(n_clusters=k, random_state=42, n_init=10)
-        km.fit(embeddings, sample_weight=weights)
-        labels = km.labels_
-        if len(np.unique(labels)) < k:
-            continue
-        sampled_labels = labels[sample_idx]
-        if len(np.unique(sampled_labels)) < 2:
-            continue
-        score = silhouette_score(embeddings[sample_idx], sampled_labels, metric="cosine")
-        if score > best_score:
-            best_score = score
-            best_k = k
-
-    return best_k
-
-
 def _reduce_for_clustering(embeddings, max_dims=20):
     """Mean-center, compress with PCA, and L2-normalize before GMM to remove CLAP cone anisotropy."""
     import numpy as np
     from sklearn.decomposition import PCA
 
-    mat = np.asarray(embeddings, dtype=float)
+    mat = np.nan_to_num(np.asarray(embeddings, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     n_samples, dim = mat.shape
     if n_samples >= 3:
         mat = mat - np.mean(mat, axis=0, keepdims=True)
@@ -324,6 +316,7 @@ def _reduce_for_clustering(embeddings, max_dims=20):
         pca = PCA(n_components=n_comp, random_state=42)
         reduced = pca.fit_transform(mat)
 
+    reduced = np.nan_to_num(reduced, nan=0.0, posinf=0.0, neginf=0.0)
     norms = np.linalg.norm(reduced, axis=1, keepdims=True)
     norms = np.where(norms > 1e-9, norms, 1.0)
     return reduced / norms
@@ -335,9 +328,10 @@ def fit_gmm_clusters(embeddings, weights, min_k=3, max_k=14, fixed_k=None, pca_d
     from sklearn.metrics.pairwise import cosine_similarity
     from sklearn.mixture import GaussianMixture
 
-    mat = np.asarray(embeddings, dtype=float)
+    mat = np.nan_to_num(np.asarray(embeddings, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     n_samples = len(mat)
-    w_arr = np.asarray(weights, dtype=float)
+    w_arr = np.nan_to_num(np.asarray(weights, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    w_arr = np.maximum(0.0, w_arr)
     if len(w_arr) != n_samples or float(w_arr.sum()) <= 0.0:
         w_arr = np.ones(n_samples, dtype=float)
 
@@ -459,12 +453,17 @@ def fit_gmm_clusters(embeddings, weights, min_k=3, max_k=14, fixed_k=None, pca_d
         c_centers.append(c_vec)
     c_centers_mat = np.vstack(c_centers)
 
-    # Tighten cluster bounds in mean-centered full-D cosine space
+    # Tighten cluster bounds in mean-centered full-D cosine space and keep soft probs consistent
     sims = cosine_similarity(mat_centered, c_centers_mat)
     for i in range(len(labels)):
         best_c = int(np.argmax(sims[i]))
         if sims[i, best_c] > sims[i, labels[i]] + 0.03:
             labels[i] = best_c
+            shifted = (sims[i] - float(np.max(sims[i]))) * 6.0
+            exps = np.exp(shifted)
+            denom = float(exps.sum())
+            if denom > 1e-9:
+                probs[i] = exps / denom
 
     final_centers = []
     for c in range(n_comp):
@@ -483,17 +482,22 @@ def fit_gmm_clusters(embeddings, weights, min_k=3, max_k=14, fixed_k=None, pca_d
     return labels, np.vstack(final_centers), probs, bic_scores
 
 
-def fit_hdbscan_clusters(embeddings, weights, umap_dims=10, min_cluster_ratio=0.018, max_cluster_share=0.22):
+def fit_hdbscan_clusters(embeddings, weights, umap_dims=10, min_cluster_ratio=0.024, max_cluster_share=0.22):
     """Density-based clustering in cosine-UMAP manifold via HDBSCAN, allowing -1 unclustered outliers."""
     import numpy as np
-    from sklearn.cluster import HDBSCAN
     from sklearn.mixture import GaussianMixture
 
-    mat = np.asarray(embeddings, dtype=float)
+    mat = np.nan_to_num(np.asarray(embeddings, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     n_samples = len(mat)
-    w_arr = np.asarray(weights, dtype=float)
+    w_arr = np.nan_to_num(np.asarray(weights, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    w_arr = np.maximum(0.0, w_arr)
     if len(w_arr) != n_samples or float(w_arr.sum()) <= 0.0:
         w_arr = np.ones(n_samples, dtype=float)
+
+    try:
+        from sklearn.cluster import HDBSCAN
+    except ImportError:
+        return fit_gmm_clusters(mat, w_arr, min_k=3, max_k=14, max_cluster_share=max_cluster_share)
 
     if n_samples < 30:
         return fit_gmm_clusters(mat, w_arr, min_k=2, max_k=min(6, max(2, n_samples - 1)), max_cluster_share=max_cluster_share)
@@ -553,11 +557,13 @@ def fit_hdbscan_clusters(embeddings, weights, umap_dims=10, min_cluster_ratio=0.
             sub_gmm = GaussianMixture(
                 n_components=2, covariance_type="diag", reg_covar=1e-4, n_init=5, random_state=42
             ).fit(sub_x)
-            sub_lbls = np.argmax(sub_gmm.predict_proba(sub_x), axis=1)
+            sub_p = sub_gmm.predict_proba(sub_x)
+            sub_lbls = np.argmax(sub_p, axis=1)
             if int(np.sum(sub_lbls == 0)) < min_half or int(np.sum(sub_lbls == 1)) < min_half:
                 break
             new_cid = max(cur_ids) + 1
             raw_labels[big_mask] = np.where(sub_lbls == 0, biggest, new_cid)
+            raw_probs[big_mask] = np.max(sub_p, axis=1)
 
     final_ids = sorted(c for c in set(raw_labels.tolist()) if c >= 0)
     id_map = {old_cid: new_idx for new_idx, old_cid in enumerate(final_ids)}
@@ -634,23 +640,24 @@ def fit_hierarchical_macro_clusters(
     weights,
     track_ids,
     metadata,
-    min_macro_ratio=0.03,
+    min_macro_ratio=0.02,
     attach_threshold=0.30,
     refine_margin=0.10,
     cohesion_floor=0.18,
 ):
     """
     Hybrid Level-1 macro-genre clustering:
-    1. Keep universal macro-genres with >= max(25, min_macro_ratio * N) tracks.
+    1. Keep universal macro-genres with >= max(18, min_macro_ratio * N) tracks.
     2. Fold rare/missing-macro tracks into nearest macro centroid in centered 512-D CLAP space (>= attach_threshold).
     3. Run 1 light centroid refinement pass (move only if another macro beats current by >= refine_margin).
     Falls back to GMM if fewer than 2 macro-genres qualify.
     """
     import numpy as np
 
-    mat = np.asarray(embeddings, dtype=float)
+    mat = np.nan_to_num(np.asarray(embeddings, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
     n_samples = len(mat)
-    w_arr = np.asarray(weights, dtype=float)
+    w_arr = np.nan_to_num(np.asarray(weights, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    w_arr = np.maximum(0.0, w_arr)
     if len(w_arr) != n_samples or float(w_arr.sum()) <= 0.0:
         w_arr = np.ones(n_samples, dtype=float)
 
@@ -775,7 +782,7 @@ def fit_hierarchical_macro_clusters(
             trad_cnt = sum(1 for i in c_idx if "traditional pop" in str(metadata.get(str(track_ids[i]), {}).get("genres") or "").lower())
             if trad_cnt >= max(8, int(0.20 * len(c_idx))):
                 title = "Jazz & Standards"
-        elif raw_m == "soundtrack / ambient":
+        elif raw_m == "soundtrack":
             c_idx = np.where(labels == new_c)[0]
             cls_cnt = sum(1 for i in c_idx if "classical" in str(metadata.get(str(track_ids[i]), {}).get("genres") or "").lower())
             if cls_cnt >= max(8, int(0.15 * len(c_idx))):
@@ -897,13 +904,12 @@ def fit_subclusters_for_macro(
     parent_genre_counts = {}
     for gp in cluster_idx:
         tid = kept_track_ids[gp]
-        for g in {x.strip().lower() for x in str(metadata[tid].get("genres") or "").split(",") if x.strip()}:
+        for g in {x.strip().lower() for x in str(metadata.get(tid, {}).get("genres") or "").split(",") if x.strip()}:
             parent_genre_counts[g] = parent_genre_counts.get(g, 0) + 1
 
     subclusters_out = []
     tid_to_sub_id = {}
     used_sub_names = set()
-    used_sub_artists = set()
 
     for sid in range(n_k):
         local_pos = np.where(sub_labels == sid)[0]
@@ -914,7 +920,7 @@ def fit_subclusters_for_macro(
             tid_to_sub_id[kept_track_ids[gp]] = sid
 
         sw = weights[global_pos]
-        s_center = np.mean(kept_embeddings[global_pos], axis=0)
+        s_center = np.average(kept_embeddings[global_pos], axis=0, weights=sw) if float(sw.sum()) > 1e-9 else np.mean(kept_embeddings[global_pos], axis=0)
         sn = float(np.linalg.norm(s_center))
         if sn > 0:
             s_center = s_center / sn
@@ -922,7 +928,7 @@ def fit_subclusters_for_macro(
         genre_freq = {}
         for gp in global_pos:
             tid = kept_track_ids[gp]
-            for g in {x.strip().lower() for x in str(metadata[tid].get("genres") or "").split(",") if x.strip()}:
+            for g in {x.strip().lower() for x in str(metadata.get(tid, {}).get("genres") or "").split(",") if x.strip()}:
                 if g == parent_low or (parent_tokens and g in parent_tokens):
                     continue
                 genre_freq[g] = genre_freq.get(g, 0.0) + 1.0
@@ -934,11 +940,15 @@ def fit_subclusters_for_macro(
         top_g = [g.title() for g, _ in sorted(tfidf.items(), key=lambda x: x[1], reverse=True)[:3]]
 
         sims = cosine_similarity([s_center], kept_embeddings[global_pos])[0]
-        top_local = np.argsort(sims)[::-1][:5]
+        log_sw = np.log1p(np.maximum(0.0, sw))
+        log_sw_max = float(np.max(log_sw)) if len(log_sw) else 0.0
+        w_factor = (0.55 + 0.45 * (log_sw / log_sw_max)) if log_sw_max > 1e-9 else np.ones_like(sims)
+        anchor_scores = sims * w_factor
+        top_local = np.argsort(anchor_scores)[::-1][:5]
         anchors = [
             {
-                "name": metadata[kept_track_ids[global_pos[li]]]["name"],
-                "artist": metadata[kept_track_ids[global_pos[li]]]["artists"],
+                "name": metadata.get(kept_track_ids[global_pos[li]], {}).get("name", "Unknown"),
+                "artist": metadata.get(kept_track_ids[global_pos[li]], {}).get("artists", "Unknown"),
                 "similarity": round(float(sims[li]), 3),
             }
             for li in top_local
@@ -966,16 +976,14 @@ def build_vibe_label(cluster_id, top_genre_names, anchor_tracks, cluster_size, u
     """Construct a human-readable, guaranteed-unique vibe title for a cluster."""
     artist_counts = {}
     for tr in anchor_tracks or []:
-        art_raw = str(tr.get("artist") or "").strip()
-        primary = art_raw.split(",")[0].strip() if art_raw else ""
+        primary = _extract_primary_artist(tr.get("artist") or "")
         if primary and primary.lower() != "unknown":
             artist_counts[primary] = artist_counts.get(primary, 0) + 1
 
     top_artist = sorted(artist_counts.items(), key=lambda x: x[1], reverse=True)[0][0] if artist_counts else ""
     second_artist = ""
     for tr in anchor_tracks or []:
-        art_raw = str(tr.get("artist") or "").strip()
-        primary = art_raw.split(",")[0].strip() if art_raw else ""
+        primary = _extract_primary_artist(tr.get("artist") or "")
         if primary and primary.lower() != "unknown" and primary.lower() != top_artist.lower():
             second_artist = primary
             break
@@ -1025,7 +1033,10 @@ def name_clusters_with_ollama(clusters_out, prefs=None, custom_labels=None, time
     if str(eff_prefs.get("llm_backend") or "").strip().lower() != "ollama":
         return False
 
-    base_url = str(eff_prefs.get("ollama_url") or getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434")).rstrip("/")
+    base_url = _sanitize_llm_url(
+        eff_prefs.get("ollama_url"),
+        default=getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434"),
+    )
     model = str(eff_prefs.get("ollama_model") or getattr(config, "DEFAULT_OLLAMA_MODEL", "qwen3:8b")).strip()
     if not model:
         return False
@@ -1070,6 +1081,7 @@ def name_clusters_with_ollama(clusters_out, prefs=None, custom_labels=None, time
                 "options": {"temperature": 0.2, "num_predict": 400},
             },
             timeout=timeout,
+            allow_redirects=False,
         )
         if resp.status_code != 200:
             return False
@@ -1154,24 +1166,12 @@ def compute_yearly_centroids(track_ids, embeddings, metadata, history_by_id=None
     for idx, raw_tid in enumerate(track_ids):
         tid = str(raw_tid)
         meta = metadata.get(tid, {})
-        candidate_ids = [tid] + [str(a) for a in (meta.get("alt_ids") or [])]
-
-        timestamps = []
-        for cid in candidate_ids:
-            rec = history_by_id.get(cid)
-            if rec and rec.get("stream_timestamps"):
-                timestamps.extend(rec["stream_timestamps"])
-        if not timestamps:
-            fp = get_track_fingerprint(meta.get("name", ""), meta.get("artists", ""))
-            fp_rec = history_by_fp.get(fp)
-            if fp_rec and fp_rec.get("stream_timestamps"):
-                timestamps.extend(fp_rec["stream_timestamps"])
-
+        timestamps, _, _ = _collect_track_history(tid, meta, history_by_id, history_by_fp)
         if not timestamps:
             continue
 
         yr_counts = {}
-        for ts in set(timestamps):
+        for ts in timestamps:
             dt = parse_spotify_timestamp(ts)
             if dt is not None:
                 yr_counts[dt.year] = yr_counts.get(dt.year, 0) + 1
@@ -1214,18 +1214,7 @@ def _filter_by_era(kept_indices, track_ids, metadata, history_by_id, history_by_
     for idx in kept_indices:
         tid = str(track_ids[idx])
         meta = metadata.get(tid, {})
-        candidate_ids = [tid] + [str(a) for a in (meta.get("alt_ids") or [])]
-
-        timestamps = []
-        for cid in candidate_ids:
-            rec = history_by_id.get(cid)
-            if rec and rec.get("stream_timestamps"):
-                timestamps.extend(rec["stream_timestamps"])
-        if not timestamps:
-            fp = get_track_fingerprint(meta.get("name", ""), meta.get("artists", ""))
-            fp_rec = history_by_fp.get(fp)
-            if fp_rec and fp_rec.get("stream_timestamps"):
-                timestamps.extend(fp_rec["stream_timestamps"])
+        timestamps, _, _ = _collect_track_history(tid, meta, history_by_id, history_by_fp)
 
         in_era = False
         if timestamps:
@@ -1263,16 +1252,19 @@ def main():
     )
     parser.add_argument(
         "--method",
-        choices=["auto", "hierarchical", "hdbscan", "gmm", "kmeans"],
+        choices=["auto", "hierarchical", "hdbscan", "gmm"],
         default="auto",
-        help="Clustering algorithm: hierarchical (macro-genres + sub-vibes), hdbscan, gmm, or kmeans (default: auto)",
+        help="Clustering algorithm: hierarchical (macro-genres + sub-vibes), hdbscan, or gmm (default: auto)",
     )
     parser.add_argument("--k", type=int, default=None, help="Optional fixed number of clusters")
     parser.add_argument("--no-llm-names", action="store_true", help="Skip batched Ollama cluster naming")
     args = parser.parse_args()
 
+    if args.era_start is not None and args.era_end is not None and args.era_start > args.era_end:
+        print(f"❌ Error: --era-start ({args.era_start}) cannot exceed --era-end ({args.era_end}).")
+        sys.exit(1)
+
     import numpy as np
-    from sklearn.cluster import KMeans
     from sklearn.metrics.pairwise import cosine_similarity
 
     prefs = get_effective_preferences()
@@ -1300,13 +1292,23 @@ def main():
         sys.exit(1)
 
     with np.load(npz_path) as data:
-        embeddings = np.array(data["embeddings"])
+        embeddings = np.nan_to_num(np.array(data["embeddings"], dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
         track_ids = [str(tid) for tid in data["track_ids"]]
+        embed_backend = (
+            str(data["embed_backend"].item() if hasattr(data["embed_backend"], "item") else data["embed_backend"])
+            if "embed_backend" in data
+            else ("clap" if embeddings.ndim == 2 and embeddings.shape[1] == 512 else "minilm")
+        )
 
     metadata = load_json_safe(meta_path)
-    if not isinstance(metadata, dict) or len(embeddings) == 0:
-        print("❌ Error: Vector matrix or metadata is empty.")
+    if not isinstance(metadata, dict) or len(embeddings) == 0 or len(embeddings) != len(track_ids):
+        print("❌ Error: Vector matrix or metadata is empty or mismatched.")
         sys.exit(1)
+
+    # Clear stale sub_cluster_id across all metadata entries before reclustering
+    for info in metadata.values():
+        if isinstance(info, dict):
+            info.pop("sub_cluster_id", None)
 
     print(f"      ✅ Loaded {embeddings.shape[0]} tracks of {embeddings.shape[1]}-dimensions.")
 
@@ -1391,7 +1393,7 @@ def main():
     probs = None
     macro_names_by_cid = {}
     if cluster_method == "hierarchical":
-        min_macro_ratio = float(getattr(config, "MACRO_MIN_CLUSTER_RATIO", 0.03))
+        min_macro_ratio = float(getattr(config, "MACRO_MIN_CLUSTER_RATIO", 0.02))
         print("\n[3/3] Analyzing Taste Macro-Genres & Sub-Vibes (Hybrid CLAP + Global Taxonomy)...")
         labels, cluster_centers, probs, macro_names_by_cid = fit_hierarchical_macro_clusters(
             kept_embeddings,
@@ -1405,7 +1407,7 @@ def main():
         print(f"      -> Discovered {n_clusters} macro-genre clusters ({noise_cnt} unclustered / eclectic tracks)")
     elif cluster_method == "hdbscan":
         umap_dims = int(getattr(config, "HDBSCAN_UMAP_DIMS", 10))
-        min_ratio = float(getattr(config, "HDBSCAN_MIN_CLUSTER_RATIO", 0.018))
+        min_ratio = float(getattr(config, "HDBSCAN_MIN_CLUSTER_RATIO", 0.024))
         print(f"\n[3/3] Analyzing Taste Sub-Clusters (UMAP-{umap_dims} + HDBSCAN Density)...")
         labels, cluster_centers, probs, bic_scores = fit_hdbscan_clusters(
             kept_embeddings,
@@ -1417,7 +1419,8 @@ def main():
         n_clusters = len(cluster_centers)
         noise_cnt = int(np.sum(labels < 0))
         print(f"      -> Discovered {n_clusters} dense clusters ({noise_cnt} unclustered / eclectic outlier tracks)")
-    elif cluster_method == "gmm":
+    else:
+        cluster_method = "gmm"
         print(f"\n[3/3] Analyzing Taste Sub-Clusters (Centered PCA-{pca_dims} + GMM + BIC)...")
         labels, cluster_centers, probs, bic_scores = fit_gmm_clusters(
             kept_embeddings,
@@ -1432,17 +1435,6 @@ def main():
         if bic_scores:
             bic_line = " | ".join(f"k={kk}:{vv:.0f}" for kk, vv in sorted(bic_scores.items()))
             print(f"      -> Selected k={n_clusters} via BIC ({bic_line})")
-    else:
-        print("\n[3/3] Analyzing Taste Sub-Clusters (Adaptive Time-Weighted K-Means)...")
-        n_clusters = (
-            max(1, min(int(args.k), len(kept_embeddings) - 1))
-            if args.k is not None
-            else choose_optimal_k(kept_embeddings, weights, min_k=min_k, max_k=max_k)
-        )
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
-        kmeans.fit(kept_embeddings, sample_weight=weights)
-        labels = kmeans.labels_
-        cluster_centers = kmeans.cluster_centers_
 
     master_centroid = np.average(kept_embeddings, axis=0, weights=weights)
     mc_norm = np.linalg.norm(master_centroid)
@@ -1451,7 +1443,7 @@ def main():
 
     global_genre_counts = {}
     for tid in kept_track_ids:
-        g_str = metadata[tid].get("genres", "")
+        g_str = metadata.get(tid, {}).get("genres", "")
         if g_str:
             for g in {g.strip().lower() for g in g_str.split(",") if g.strip()}:
                 global_genre_counts[g] = global_genre_counts.get(g, 0) + 1
@@ -1484,7 +1476,7 @@ def main():
         for idx in cluster_idx:
             tid = kept_track_ids[idx]
             t_weight = float(weights[idx])
-            g_str = metadata[tid].get("genres", "")
+            g_str = metadata.get(tid, {}).get("genres", "")
             if g_str:
                 for g in (g.strip().lower() for g in g_str.split(",") if g.strip()):
                     genre_freq[g] = genre_freq.get(g, 0.0) + t_weight
@@ -1498,16 +1490,28 @@ def main():
         top_genre_names = [g[0].title() for g in top_genres[:3]]
 
         similarities = cosine_similarity([center], kept_embeddings[cluster_idx])[0]
-        top_indices = np.argsort(similarities)[::-1][:10]
+        cw_log = np.log1p(np.maximum(0.0, weights[cluster_idx]))
+        cw_log_max = float(np.max(cw_log)) if len(cw_log) else 0.0
+        recency_factor = (0.55 + 0.45 * (cw_log / cw_log_max)) if cw_log_max > 1e-9 else np.ones_like(similarities)
+        skip_factors = np.array(
+            [
+                0.35 if float(skip_ratios.get(kept_track_ids[g_i], 0.0) or 0.0) >= 0.65 else 1.0
+                for g_i in cluster_idx
+            ],
+            dtype=float,
+        )
+        anchor_scores = similarities * recency_factor * skip_factors
+        top_indices = np.argsort(anchor_scores)[::-1][:10]
 
         anchor_tracks = []
         for idx in top_indices:
             global_idx = cluster_idx[idx]
             tid = kept_track_ids[global_idx]
+            info_t = metadata.get(tid, {})
             anchor_tracks.append(
                 {
-                    "name": metadata[tid]["name"],
-                    "artist": metadata[tid]["artists"],
+                    "name": info_t.get("name", "Unknown"),
+                    "artist": info_t.get("artists", "Unknown"),
                     "similarity": round(float(similarities[idx]), 3),
                 }
             )
@@ -1534,7 +1538,7 @@ def main():
             global_genre_counts,
         )
         for s_tid, s_id in sub_assign.items():
-            metadata[s_tid]["sub_cluster_id"] = int(s_id)
+            metadata.setdefault(s_tid, {})["sub_cluster_id"] = int(s_id)
 
         clusters_out.append(
             {
@@ -1567,27 +1571,31 @@ def main():
             print(f"         Anchor: '{c['anchor_tracks'][0]['name']}' by {c['anchor_tracks'][0]['artist']}")
 
     for kept_pos, tid in enumerate(kept_track_ids):
-        metadata[tid]["recency_weight"] = float(weights[kept_pos])
+        t_meta = metadata.setdefault(tid, {})
+        t_meta["recency_weight"] = float(weights[kept_pos])
         raw_cid = int(labels[kept_pos])
-        metadata[tid]["cluster_id"] = -1 if raw_cid < 0 else int(raw_to_seq_id.get(raw_cid, -1))
-        metadata[tid]["excluded_from_taste"] = False
+        t_meta["cluster_id"] = -1 if raw_cid < 0 else int(raw_to_seq_id.get(raw_cid, -1))
+        t_meta["excluded_from_taste"] = False
         if probs is not None and raw_cid >= 0:
             row_p = probs[kept_pos]
             top2_idx = np.argsort(row_p)[::-1][:2]
-            metadata[tid]["cluster_probs"] = [
+            t_meta["cluster_probs"] = [
                 {"cluster_id": int(raw_to_seq_id.get(int(ci), 0)), "prob": round(float(row_p[ci]), 3)}
                 for ci in top2_idx
                 if float(row_p[ci]) >= 0.05 and int(ci) in raw_to_seq_id
             ]
         else:
-            metadata[tid].pop("cluster_probs", None)
+            t_meta.pop("cluster_probs", None)
         if tid in skip_ratios:
-            metadata[tid]["skip_ratio"] = skip_ratios[tid]
+            t_meta["skip_ratio"] = skip_ratios[tid]
 
     for tid in excluded_ids:
-        metadata[tid]["recency_weight"] = 0.0
-        metadata[tid]["cluster_id"] = -1
-        metadata[tid]["excluded_from_taste"] = True
+        t_meta = metadata.setdefault(tid, {})
+        t_meta["recency_weight"] = 0.0
+        t_meta["cluster_id"] = -1
+        t_meta["excluded_from_taste"] = True
+        t_meta.pop("sub_cluster_id", None)
+        t_meta.pop("cluster_probs", None)
 
     atomic_write_json(meta_path, metadata, indent=2)
 
@@ -1601,12 +1609,14 @@ def main():
 
     profile_summary = {
         "cluster_method": cluster_method,
+        "embed_backend": embed_backend,
         "master_taste_centroid": master_centroid.tolist(),
         "clusters": clusters_out,
         "unclustered_track_count": int(np.sum(labels < 0)),
         "yearly_centroids": yearly_centroids,
         "session_filters": {
             "active_provider": eff_provider,
+            "embed_backend": embed_backend,
             "avoid_artists": avoid_artists,
             "avoid_genres": avoid_genres,
             "excluded_track_count": len(excluded_ids),

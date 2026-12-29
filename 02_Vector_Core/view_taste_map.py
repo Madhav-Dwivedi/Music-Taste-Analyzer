@@ -1,7 +1,9 @@
 import argparse
 import html
 import json
+import math
 import os
+import re
 import sys
 import textwrap
 
@@ -9,21 +11,29 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from utils import (
+from core.io_utils import (
     atomic_write_json,
     atomic_write_text,
     configure_utf8_stdio,
-    extract_ytm_video_id,
     find_local_plotly_js,
+    load_json_safe,
+)
+from core.playlist_utils import (
+    extract_ytm_video_id,
     get_track_provider,
     is_real_audio_features,
     is_valid_spotify_id,
-    load_json_safe,
 )
 
 
 def _safe_json_for_script(obj):
-    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+    raw = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+    return (
+        raw.replace("</", "<\\/")
+        .replace("<!--", "<\\!--")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _plotly_text(value):
@@ -114,7 +124,13 @@ def generate_html_visualizer(
             artist = _plotly_text(raw_artist)
             genres = _plotly_text(raw_genres)
             playlists = _plotly_text(raw_playlists)
-            weight = float(info.get("recency_weight", 1.0))
+            raw_w = info.get("recency_weight", 1.0)
+            try:
+                weight = float(raw_w) if raw_w is not None else 1.0
+                if not math.isfinite(weight) or weight < 0.0:
+                    weight = 0.0
+            except (TypeError, ValueError):
+                weight = 1.0
             if weight > max_weight:
                 max_weight = weight
 
@@ -162,7 +178,7 @@ def generate_html_visualizer(
                 ht += "<br><i>Click dot to open in YouTube Music</i>"
             hover_texts.append(ht)
 
-        cluster_legend_name = f"C{cid}: {raw_vibe} ({weighted_pct}% Taste Share | {raw_count} songs)"
+        cluster_legend_name = f"C{cid}: {_plotly_text(raw_vibe)} ({weighted_pct}% Taste Share | {raw_count} songs)"
 
         traces_2d.append(
             {
@@ -232,12 +248,45 @@ def generate_html_visualizer(
 
     out_idx = [i for i, cl in enumerate(track_clusters) if cl == -1]
     if out_idx:
-        out_texts = [
-            f"<b>{_plotly_text(metadata.get(str(track_ids[i]), {}).get('name', 'Unknown'))}</b>"
-            f"<br>{_plotly_text(metadata.get(str(track_ids[i]), {}).get('artists', 'Unknown'))}"
-            f"<br>Vibe: Unclustered / Eclectic"
-            for i in out_idx
-        ]
+        out_texts = []
+        out_custom = []
+        out_sizes = []
+        out_opacities = []
+        for i in out_idx:
+            tid = str(track_ids[i])
+            info = metadata.get(tid, {})
+            raw_name = str(info.get("name", "Unknown"))
+            raw_artist = str(info.get("artists", "Unknown"))
+            raw_genres = str(info.get("genres") or "None")
+            try:
+                w = float(info.get("recency_weight", 0.5) or 0.0)
+                if not math.isfinite(w) or w < 0.0:
+                    w = 0.0
+            except (TypeError, ValueError):
+                w = 0.0
+            sp_id = (
+                tid
+                if is_valid_spotify_id(tid)
+                else (info.get("spotify_id") if is_valid_spotify_id(info.get("spotify_id")) else "")
+            )
+            vid = extract_ytm_video_id(info.get("video_id") or tid) or ""
+            prov = get_track_provider({"id": tid, "provider": info.get("provider"), "spotify_id": sp_id, "video_id": vid})
+            out_custom.append(
+                {
+                    "s": f"{raw_name} {raw_artist} {raw_genres}".lower(),
+                    "w": round(w, 3),
+                    "id": sp_id,
+                    "vid": vid,
+                    "p": prov,
+                }
+            )
+            out_sizes.append(6)
+            out_opacities.append(0.42)
+            out_texts.append(
+                f"<b>{_plotly_text(raw_name)}</b>"
+                f"<br>{_plotly_text(raw_artist)}"
+                f"<br>Vibe: Unclustered / Eclectic"
+            )
         traces_2d.append(
             {
                 "x": [float(track_coords[i][0]) for i in out_idx],
@@ -246,8 +295,9 @@ def generate_html_visualizer(
                 "type": "scatter",
                 "name": f"Unclustered / Eclectic ({len(out_idx)})",
                 "text": out_texts,
+                "customdata": out_custom,
                 "hoverinfo": "text",
-                "marker": {"size": 6, "color": "#7a7d88", "opacity": 0.42},
+                "marker": {"size": out_sizes, "color": "#7a7d88", "opacity": out_opacities},
             }
         )
         if track_coords_3d is not None and len(track_coords_3d) == len(track_coords):
@@ -260,8 +310,9 @@ def generate_html_visualizer(
                     "type": "scatter3d",
                     "name": f"Unclustered / Eclectic ({len(out_idx)})",
                     "text": out_texts,
+                    "customdata": out_custom,
                     "hoverinfo": "text",
-                    "marker": {"size": 3, "color": "#7a7d88", "opacity": 0.42},
+                    "marker": {"size": [3 for _ in out_idx], "color": "#7a7d88", "opacity": out_opacities},
                 }
             )
 
@@ -312,13 +363,14 @@ def generate_html_visualizer(
             }
         )
 
-    ev1 = float(explained_variance[0]) * 100.0 if explained_variance and len(explained_variance) >= 1 else 0.0
-    ev2 = float(explained_variance[1]) * 100.0 if explained_variance and len(explained_variance) >= 2 else 0.0
-    x_title = f"PCA Dimension 1 ({ev1:.1f}% variance)" if ev1 > 0 else "PCA Dimension 1"
-    y_title = f"PCA Dimension 2 ({ev2:.1f}% variance)" if ev2 > 0 else "PCA Dimension 2"
+    proj_label = str(projection_method or "pca").strip().upper()
+    ev1 = float(explained_variance[0]) * 100.0 if explained_variance and len(explained_variance) >= 1 and math.isfinite(float(explained_variance[0])) else 0.0
+    ev2 = float(explained_variance[1]) * 100.0 if explained_variance and len(explained_variance) >= 2 and math.isfinite(float(explained_variance[1])) else 0.0
+    x_title = f"{proj_label} Dimension 1 ({ev1:.1f}% variance)" if ev1 > 0 else f"{proj_label} Dimension 1"
+    y_title = f"{proj_label} Dimension 2 ({ev2:.1f}% variance)" if ev2 > 0 else f"{proj_label} Dimension 2"
 
-    ev3 = float(explained_variance_3d[2]) * 100.0 if explained_variance_3d and len(explained_variance_3d) >= 3 else 0.0
-    z_title = f"PCA Dimension 3 ({ev3:.1f}% variance)" if ev3 > 0 else "PCA Dimension 3"
+    ev3 = float(explained_variance_3d[2]) * 100.0 if explained_variance_3d and len(explained_variance_3d) >= 3 and math.isfinite(float(explained_variance_3d[2])) else 0.0
+    z_title = f"{proj_label} Dimension 3 ({ev3:.1f}% variance)" if ev3 > 0 else f"{proj_label} Dimension 3"
     slider_max = max(20, int(min(100, round(max_weight))))
 
     if era_trajectory:
@@ -359,7 +411,8 @@ def generate_html_visualizer(
         if local_js:
             try:
                 with open(local_js, "r", encoding="utf-8", errors="replace") as pf:
-                    plotly_tag = f"<script>{pf.read().replace('</script>', '<\\/script>')}</script>"
+                    safe_js = re.sub(r"</script>", r"<\/script>", pf.read(), flags=re.IGNORECASE)
+                    plotly_tag = f"<script>{safe_js}</script>"
             except OSError:
                 pass
 
@@ -479,7 +532,7 @@ def generate_html_visualizer(
 <body>
     <div class="header">
         <h1>🌌 MUSIC TASTE ANALYZER - RECENCY-WEIGHTED TASTE VECTOR MAP</h1>
-        <p>PCA Projection of <b>{len(track_coords)} tracks</b> across <b>{len(clusters)} Vibe Clusters</b>.</p>
+        <p>{html.escape(proj_label, quote=True)} Projection of <b>{len(track_coords)} tracks</b> across <b>{len(clusters)} Vibe Clusters</b>.</p>
         <div class="legend-note">💡 Point Size &amp; Opacity reflect <b>Recency Weight</b>. Click any track dot to open it in Spotify!</div>
     </div>
     <div id="offlineBanner">⚠️ Plotly visualization library failed to load (offline or CDN blocked). Cluster summaries remain available below.</div>
@@ -672,11 +725,28 @@ def main():
         active_indices = list(range(len(raw_track_ids)))
         excluded_count = 0
 
-    embeddings = raw_embeddings[active_indices]
+    embeddings = np.nan_to_num(raw_embeddings[active_indices].astype(float), nan=0.0, posinf=0.0, neginf=0.0)
     track_ids = [raw_track_ids[i] for i in active_indices]
+    dim = embeddings.shape[1]
 
-    master_centroid = np.array(summary.get("master_taste_centroid"), dtype=float)
-    cluster_centers = np.array([c["centroid_vector"] for c in clusters], dtype=float)
+    raw_master = summary.get("master_taste_centroid")
+    if isinstance(raw_master, list) and len(raw_master) == dim:
+        master_centroid = np.nan_to_num(np.array(raw_master, dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
+    else:
+        master_centroid = np.mean(embeddings, axis=0)
+
+    valid_clusters = []
+    center_rows = []
+    for c in clusters:
+        cvec = c.get("centroid_vector") if isinstance(c, dict) else None
+        if isinstance(cvec, list) and len(cvec) == dim:
+            valid_clusters.append(c)
+            center_rows.append(np.nan_to_num(np.array(cvec, dtype=float), nan=0.0, posinf=0.0, neginf=0.0))
+    if not valid_clusters:
+        print("❌ Error: No valid cluster centroid vectors found in taste_profile_summary.json.")
+        sys.exit(1)
+    clusters = valid_clusters
+    cluster_centers = np.vstack(center_rows)
 
     print("==================================================")
     print(" 🌌 MUSIC TASTE ANALYZER - MATHEMATICAL TASTE VECTOR MAP")
@@ -742,6 +812,15 @@ def main():
             center_coords_3d = np.hstack([center_coords, np.zeros((len(clusters), 1), dtype=float)])
             yearly_3d = [list(pt) + [0.0] for pt in yearly_2d]
             explained_variance_3d = explained_variance + [0.0]
+
+    track_coords = np.nan_to_num(track_coords, nan=0.0, posinf=0.0, neginf=0.0)
+    centroid_coord = np.nan_to_num(centroid_coord, nan=0.0, posinf=0.0, neginf=0.0)
+    center_coords = np.nan_to_num(center_coords, nan=0.0, posinf=0.0, neginf=0.0)
+    track_coords_3d = np.nan_to_num(track_coords_3d, nan=0.0, posinf=0.0, neginf=0.0)
+    centroid_coord_3d = np.nan_to_num(centroid_coord_3d, nan=0.0, posinf=0.0, neginf=0.0)
+    center_coords_3d = np.nan_to_num(center_coords_3d, nan=0.0, posinf=0.0, neginf=0.0)
+    explained_variance = [float(v) if math.isfinite(float(v)) else 0.0 for v in explained_variance]
+    explained_variance_3d = [float(v) if math.isfinite(float(v)) else 0.0 for v in explained_variance_3d]
 
     era_trajectory = []
     valid_yearly = [y for y in yearly_raw if y.get("centroid_vector")]

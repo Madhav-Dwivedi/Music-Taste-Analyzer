@@ -1,6 +1,7 @@
-"""CLAP (laion/larger_clap_music) audio & text embedder + zero-shot musical tagger."""
+"""CLAP (laion/clap-htsat-unfused) audio & text embedder + zero-shot musical tagger."""
 
 import os
+import re
 import sys
 import threading
 
@@ -47,6 +48,7 @@ MACRO_GENRES = (
 )
 
 # Ordered specific-first keyword rules for mapping arbitrary provider/editorial tags -> macro-genre.
+# Specific multi-word genres (new jack swing, rhythm and blues, dancehall, post-rock) precede generic roots.
 MACRO_GENRE_KEYWORDS = (
     ("comedy / novelty", ("comedy", "parody", "novelty", "spoken word", "spoken", "humour", "humor")),
     ("metal", (
@@ -59,6 +61,12 @@ MACRO_GENRE_KEYWORDS = (
     ("hip hop", (
         "hip hop", "hip-hop", "rap", "trap", "drill", "grime", "boom bap", "phonk",
         "gangsta", "conscious hip", "g-funk", "crunk", "cloud rap",
+    )),
+    ("r&b", (
+        "r&b", "rnb", "rhythm and blues", "quiet storm", "new jack swing", "contemporary r&b",
+    )),
+    ("reggae / caribbean", (
+        "reggae", "dub", "ska", "rocksteady", "dancehall", "soca", "calypso", "caribbean",
     )),
     ("traditional pop", (
         "traditional pop", "adult standards", "crooner", "easy listening", "lounge",
@@ -75,6 +83,10 @@ MACRO_GENRE_KEYWORDS = (
         "classical", "orchestra", "symphony", "symphonic", "baroque", "opera", "chamber",
         "sonata", "concerto", "choral", "choir", "piano instrumental", "solo piano",
         "romantic era", "neoclassical", "contemporary classical",
+    )),
+    ("alternative / indie", (
+        "alternative", "indie", "shoegaze", "dream pop", "britpop", "grunge",
+        "math rock", "post-rock", "noise pop", "chamber pop", "art rock",
     )),
     ("soundtrack", (
         "soundtrack", "film score", "films/games", "movie score", "ost", "video game",
@@ -98,12 +110,6 @@ MACRO_GENRE_KEYWORDS = (
         "soul", "neo-soul", "neo soul", "motown", "funk", "disco", "nu-disco",
         "boogie", "p-funk", "gospel", "christian",
     )),
-    ("r&b", (
-        "r&b", "rnb", "rhythm and blues", "quiet storm", "new jack swing", "contemporary r&b",
-    )),
-    ("reggae / caribbean", (
-        "reggae", "dub", "ska", "rocksteady", "dancehall", "soca", "calypso", "caribbean",
-    )),
     ("latin", (
         "latin", "reggaeton", "salsa", "bachata", "merengue", "cumbia", "mariachi",
         "norteno", "norteño", "banda", "ranchera", "corrido", "mexicano", "regional mexican",
@@ -124,10 +130,6 @@ MACRO_GENRE_KEYWORDS = (
         "folk", "singer-songwriter", "singer songwriter", "singer & songwriter",
         "americana", "acoustic", "appalachian", "roots",
     )),
-    ("alternative / indie", (
-        "alternative", "indie", "shoegaze", "dream pop", "britpop", "grunge",
-        "math rock", "post-rock", "noise pop", "chamber pop", "art rock",
-    )),
     ("rock", (
         "rock", "classic rock", "hard rock", "psychedelic", "prog", "progressive rock",
         "glam rock", "southern rock", "garage rock", "surf rock", "rockabilly",
@@ -136,6 +138,17 @@ MACRO_GENRE_KEYWORDS = (
     ("pop", (
         "pop", "teen pop", "oldies", "ballad", "schlager", "art pop", "baroque pop",
     )),
+)
+
+_MACRO_KEYWORD_PATTERNS = tuple(
+    (
+        macro,
+        tuple(
+            re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", re.IGNORECASE)
+            for kw in keywords
+        ),
+    )
+    for macro, keywords in MACRO_GENRE_KEYWORDS
 )
 
 # When a coarse editorial tag (e.g. Deezer 'Pop' or 'Dance') arrives, allow CLAP to score
@@ -312,6 +325,7 @@ _SUBGENRE_TO_MACRO = {label: macro for macro, subs in SUBGENRE_HIERARCHY.items()
 
 _CLAP_LOCK = threading.Lock()
 _CACHED_CLAP = None
+_CACHED_TAG_MODEL_ID = None
 _CACHED_TAG_MATRIX = None
 _CACHED_SUB_MATRICES = None
 
@@ -339,8 +353,8 @@ def map_tags_to_macro_genres(raw_tags):
                 seen.add(parent)
                 matched.append(parent)
             continue
-        for macro, keywords in MACRO_GENRE_KEYWORDS:
-            if any(kw in low for kw in keywords):
+        for macro, patterns in _MACRO_KEYWORD_PATTERNS:
+            if any(pat.search(low) for pat in patterns):
                 if macro not in seen:
                     seen.add(macro)
                     matched.append(macro)
@@ -365,7 +379,7 @@ def _extract_feature_tensor(output):
 
 
 def get_clap_model(model_id=None):
-    """Load and cache CLAP processor and model (CUDA if available, else CPU)."""
+    """Load and cache CLAP processor and model (CUDA if available, with safe CPU fallback)."""
     global _CACHED_CLAP
     import torch
     from transformers import ClapModel, ClapProcessor
@@ -379,21 +393,32 @@ def get_clap_model(model_id=None):
         print(f"[CLAP] Loading {target_id} on {device.upper()}...")
         processor = ClapProcessor.from_pretrained(target_id)
         model = ClapModel.from_pretrained(target_id)
-        model.to(device)
+        try:
+            model.to(device)
+        except Exception as exc:
+            if device != "cpu":
+                print(f"[CLAP] CUDA init/OOM failed ({exc}); falling back to CPU...")
+                device = "cpu"
+                model.to("cpu")
+            else:
+                raise
         model.eval()
         model.is_clap = True
         model._clap_device = device
+        model._clap_model_id = target_id
         model.is_static_npu = False
         _CACHED_CLAP = (target_id, processor, model, device)
         return processor, model, device
 
 
 def _slice_audio_windows(waveform_48k, sr=48000, window_sec=10.0, max_windows=3):
-    wav = np.asarray(waveform_48k, dtype=np.float32)
+    wav = np.nan_to_num(np.asarray(waveform_48k, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if wav.ndim > 1:
         wav = np.mean(wav, axis=0)
-    win_samples = int(sr * window_sec)
     n = len(wav)
+    if n == 0:
+        raise ValueError("Empty waveform cannot be embedded.")
+    win_samples = max(1, int(sr * window_sec))
     if n <= win_samples:
         return [wav]
 
@@ -408,24 +433,65 @@ def _slice_audio_windows(waveform_48k, sr=48000, window_sec=10.0, max_windows=3)
     return [wav[s : s + win_samples] for s in starts]
 
 
+def _call_clap_audio_processor(processor, chunks, sr):
+    try:
+        return processor(audios=chunks, sampling_rate=sr, return_tensors="pt")
+    except TypeError:
+        return processor(audio=chunks, sampling_rate=sr, return_tensors="pt")
+
+
 def embed_audio_waveform(waveform_48k, processor, model, device="cpu", max_windows=3, sr=48000):
     """Embed a 48kHz mono waveform by averaging 10s CLAP windows into one L2-normalized 512-D vector."""
     import torch
 
-    chunks = _slice_audio_windows(waveform_48k, sr=sr, window_sec=10.0, max_windows=max_windows)
-    inputs = processor(audio=chunks, sampling_rate=sr, return_tensors="pt")
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-    with torch.no_grad():
-        raw = model.get_audio_features(**inputs)
-        feats = _extract_feature_tensor(raw)
-        feats = torch.nn.functional.normalize(feats, p=2, dim=1)
-        mean_vec = feats.mean(dim=0, keepdim=True)
-        mean_vec = torch.nn.functional.normalize(mean_vec, p=2, dim=1)
-    return mean_vec[0].detach().cpu().numpy().astype(np.float32)
+    wav = np.nan_to_num(np.asarray(waveform_48k, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if wav.ndim > 1:
+        wav = np.mean(wav, axis=0)
+    if len(wav) == 0:
+        raise ValueError("Empty waveform cannot be embedded.")
+    eff_sr = int(sr or 48000)
+    if eff_sr != 48000:
+        try:
+            import librosa
+
+            wav = librosa.resample(wav, orig_sr=eff_sr, target_sr=48000).astype(np.float32)
+            eff_sr = 48000
+        except Exception:
+            eff_sr = 48000
+
+    chunks = _slice_audio_windows(wav, sr=eff_sr, window_sec=10.0, max_windows=max_windows)
+    inputs_cpu = _call_clap_audio_processor(processor, chunks, eff_sr)
+    eff_dev = getattr(model, "_clap_device", None) or device or "cpu"
+
+    def _run_on(dev):
+        inputs = {k: v.to(dev) for k, v in inputs_cpu.items()}
+        with torch.no_grad():
+            raw = model.get_audio_features(**inputs)
+            feats = _extract_feature_tensor(raw)
+            feats = torch.nn.functional.normalize(feats, p=2, dim=1)
+            mean_vec = feats.mean(dim=0, keepdim=True)
+            mean_vec = torch.nn.functional.normalize(mean_vec, p=2, dim=1)
+        return mean_vec[0].detach().cpu().numpy().astype(np.float32)
+
+    try:
+        out = _run_on(eff_dev)
+    except RuntimeError as exc:
+        if eff_dev != "cpu" and ("out of memory" in str(exc).lower() or "cuda" in str(exc).lower()):
+            print(f"[CLAP] CUDA audio inference error ({exc}); falling back to CPU...")
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            model.to("cpu")
+            model._clap_device = "cpu"
+            out = _run_on("cpu")
+        else:
+            raise
+    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
 
 def embed_texts_clap(texts, processor, model, device=None, batch_size=32):
-    """Embed text strings into the 512-D CLAP space."""
+    """Embed text strings into the 512-D CLAP space with CUDA OOM fallback."""
     import torch
 
     if not texts:
@@ -436,19 +502,36 @@ def embed_texts_clap(texts, processor, model, device=None, batch_size=32):
     with torch.no_grad():
         for i in range(0, len(texts), batch_size):
             batch = [str(t or "") for t in texts[i : i + batch_size]]
-            inputs = processor(text=batch, return_tensors="pt", padding=True, truncation=True)
-            inputs = {k: v.to(dev) for k, v in inputs.items()}
-            raw = model.get_text_features(**inputs)
+            inputs_cpu = processor(text=batch, return_tensors="pt", padding=True, truncation=True)
+            try:
+                inputs = {k: v.to(dev) for k, v in inputs_cpu.items()}
+                raw = model.get_text_features(**inputs)
+            except RuntimeError as exc:
+                if dev != "cpu" and ("out of memory" in str(exc).lower() or "cuda" in str(exc).lower()):
+                    print(f"[CLAP] CUDA text inference error ({exc}); falling back to CPU...")
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    dev = "cpu"
+                    model.to("cpu")
+                    model._clap_device = "cpu"
+                    inputs = {k: v.to("cpu") for k, v in inputs_cpu.items()}
+                    raw = model.get_text_features(**inputs)
+                else:
+                    raise
             feats = _extract_feature_tensor(raw)
             feats = torch.nn.functional.normalize(feats, p=2, dim=1)
-            chunks.append(feats.detach().cpu().numpy().astype(np.float32))
+            arr = np.nan_to_num(feats.detach().cpu().numpy(), nan=0.0, posinf=0.0, neginf=0.0)
+            chunks.append(arr.astype(np.float32))
     return np.vstack(chunks)
 
 
 def _ensure_tag_matrices(processor, model, device=None):
-    global _CACHED_TAG_MATRIX, _CACHED_SUB_MATRICES
+    global _CACHED_TAG_MODEL_ID, _CACHED_TAG_MATRIX, _CACHED_SUB_MATRICES
+    model_key = getattr(model, "_clap_model_id", None) or id(model)
     with _CLAP_LOCK:
-        if _CACHED_TAG_MATRIX is None or _CACHED_SUB_MATRICES is None:
+        if _CACHED_TAG_MATRIX is None or _CACHED_SUB_MATRICES is None or _CACHED_TAG_MODEL_ID != model_key:
             full_mat = embed_texts_clap(TAG_BANK, processor, model, device=device)
             _CACHED_TAG_MATRIX = full_mat
             sub_map = {}
@@ -461,6 +544,7 @@ def _ensure_tag_matrices(processor, model, device=None):
                 )
                 cursor += n_sub
             _CACHED_SUB_MATRICES = sub_map
+            _CACHED_TAG_MODEL_ID = model_key
         return _CACHED_TAG_MATRIX, _CACHED_SUB_MATRICES
 
 

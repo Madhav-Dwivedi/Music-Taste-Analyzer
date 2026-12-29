@@ -10,21 +10,24 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import config
-from utils import (
+from core.io_utils import (
     atomic_output_file,
     atomic_write_json,
     configure_utf8_stdio,
+    get_openvino_devices,
+    load_json_safe,
+)
+from core.playlist_utils import (
+    _extract_primary_artist,
     extract_ytm_video_id,
     format_audio_feature_text,
-    get_effective_preferences,
-    get_openvino_devices,
     get_track_fingerprint,
     get_track_provider,
     is_real_audio_features,
     is_valid_spotify_id,
-    load_json_safe,
     load_merged_music_profile,
 )
+from core.preferences import _sanitize_llm_url, get_effective_preferences
 
 MODEL_ID = config.EMBED_MODEL_ID
 EMBED_MODEL_DIR = getattr(config, "EMBED_MODEL_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "embed_ov_model"))
@@ -39,12 +42,23 @@ def mean_pooling(model_output, attention_mask):
     return torch.sum(token_embeddings * input_mask_expanded, 1) / torch.clamp(input_mask_expanded.sum(1), min=1e-9)
 
 
-def _has_cached_openvino_ir(model_dir):
-    return (
+def _has_cached_openvino_ir(model_dir, expected_model_id=None):
+    if not (
         os.path.isdir(model_dir)
         and os.path.exists(os.path.join(model_dir, "openvino_model.xml"))
         and os.path.exists(os.path.join(model_dir, "openvino_model.bin"))
-    )
+    ):
+        return False
+    marker_path = os.path.join(model_dir, ".model_id")
+    target_id = str(expected_model_id or MODEL_ID).strip()
+    if os.path.exists(marker_path):
+        try:
+            with open(marker_path, "r", encoding="utf-8") as mf:
+                return mf.read().strip() == target_id
+        except OSError:
+            return False
+    # Legacy cache without marker: only trust if MODEL_ID matches the original default
+    return target_id == "sentence-transformers/all-MiniLM-L6-v2"
 
 
 def get_openvino_model():
@@ -60,13 +74,18 @@ def get_openvino_model():
     try:
         from optimum.intel import OVModelForFeatureExtraction
 
-        if not _has_cached_openvino_ir(EMBED_MODEL_DIR):
+        if not _has_cached_openvino_ir(EMBED_MODEL_DIR, MODEL_ID):
             print(f"      * Exporting & caching OpenVINO IR to {EMBED_MODEL_DIR}...")
             os.makedirs(EMBED_MODEL_DIR, exist_ok=True)
             exported_model = OVModelForFeatureExtraction.from_pretrained(MODEL_ID, export=True, compile=False)
             # Save BEFORE any NPU static reshape so the cached IR stays dynamic for GPU/CPU.
             exported_model.save_pretrained(EMBED_MODEL_DIR)
             tokenizer.save_pretrained(EMBED_MODEL_DIR)
+            try:
+                with open(os.path.join(EMBED_MODEL_DIR, ".model_id"), "w", encoding="utf-8") as mf:
+                    mf.write(str(MODEL_ID).strip())
+            except OSError:
+                pass
             model_source = EMBED_MODEL_DIR
             export_flag = False
         else:
@@ -206,6 +225,8 @@ def build_semantic_documents(profile):
             sp_id = t.get("spotify_id") if is_valid_spotify_id(t.get("spotify_id")) else (tid if is_valid_spotify_id(tid) else None)
             yt_vid = extract_ytm_video_id(t.get("video_id") or tid)
 
+            added_at = str(t.get("added_at") or "").strip() or None
+
             if fp not in fp_to_canonical_tid:
                 fp_to_canonical_tid[fp] = tid
                 pl_list = list(playlists_for_tid)
@@ -213,9 +234,11 @@ def build_semantic_documents(profile):
                 unique_tracks[tid] = {
                     "name": name,
                     "artists": ", ".join(artist_names) if artist_names else "Unknown",
+                    "artist_list": list(artist_names),
                     "genres_list": track_genres,
                     "playlist_list": pl_list,
                     "year": release_year,
+                    "added_at": added_at,
                     "explicit": explicit_tag or "Clean",
                     "alt_ids": [],
                     "_providers": prov_set,
@@ -227,6 +250,10 @@ def build_semantic_documents(profile):
                 canon = unique_tracks[canon_tid]
                 if tid != canon_tid and tid not in canon["alt_ids"]:
                     canon["alt_ids"].append(tid)
+                if not canon.get("artist_list") and artist_names:
+                    canon["artist_list"] = list(artist_names)
+                if added_at and (not canon.get("added_at") or added_at > str(canon["added_at"])):
+                    canon["added_at"] = added_at
                 if t_prov == "both":
                     canon["_providers"].update(("spotify", "ytmusic"))
                 else:
@@ -388,7 +415,7 @@ def inherit_artist_genres(track_ids, metadata, min_majority=0.60):
     artist_tags = {}
     for tid in track_ids:
         info = metadata.get(str(tid), {})
-        primary_artist = str(info.get("artists") or "").split(",")[0].strip().lower()
+        primary_artist = _extract_primary_artist(info.get("artist_list") or info.get("artists")).lower()
         if not primary_artist or primary_artist in ("unknown", "various artists"):
             continue
         macro = str(info.get("macro_genre") or "").strip().lower()
@@ -406,7 +433,7 @@ def inherit_artist_genres(track_ids, metadata, min_majority=0.60):
         info = metadata.get(str(tid), {})
         if (info.get("genres") or "").strip() and (info.get("macro_genre") or "").strip():
             continue
-        primary_artist = str(info.get("artists") or "").split(",")[0].strip().lower()
+        primary_artist = _extract_primary_artist(info.get("artist_list") or info.get("artists")).lower()
         if primary_artist not in artist_macros:
             continue
         m_counts = artist_macros[primary_artist]
@@ -438,7 +465,10 @@ def enrich_missing_genres_with_ollama(track_indices, track_ids, metadata, prefs=
     if str(eff_prefs.get("llm_backend") or "").strip().lower() != "ollama":
         return 0
 
-    base_url = str(eff_prefs.get("ollama_url") or getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434")).rstrip("/")
+    base_url = _sanitize_llm_url(
+        eff_prefs.get("ollama_url"),
+        default=getattr(config, "DEFAULT_OLLAMA_URL", "http://127.0.0.1:11434"),
+    )
     model = str(eff_prefs.get("ollama_model") or getattr(config, "DEFAULT_OLLAMA_MODEL", "qwen3:8b")).strip()
     if not model:
         return 0
@@ -475,6 +505,7 @@ def enrich_missing_genres_with_ollama(track_indices, track_ids, metadata, prefs=
                     "options": {"temperature": 0.1, "num_predict": 800},
                 },
                 timeout=timeout,
+                allow_redirects=False,
             )
             if resp.status_code != 200:
                 continue
@@ -508,7 +539,7 @@ def enrich_missing_genres_with_ollama(track_indices, track_ids, metadata, prefs=
 def _center_and_normalize(mat):
     import numpy as np
 
-    arr = np.asarray(mat, dtype=np.float32)
+    arr = np.nan_to_num(np.asarray(mat, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if len(arr) == 0:
         return arr
     if len(arr) >= 3:
@@ -522,53 +553,80 @@ def align_text_to_audio_manifold(audio_centered, text_centered_audio, text_cente
     """Project CLAP text embeddings onto the centered CLAP audio manifold via paired Ridge regression."""
     import numpy as np
 
-    all_t = np.asarray(text_centered_all, dtype=np.float32)
+    all_t = np.nan_to_num(np.asarray(text_centered_all, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if len(audio_centered) < 20 or len(audio_centered) != len(text_centered_audio) or len(all_t) == 0:
         return all_t
 
     from sklearn.linear_model import Ridge
 
+    x_train = np.nan_to_num(np.asarray(text_centered_audio, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    y_train = np.nan_to_num(np.asarray(audio_centered, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     reg = Ridge(alpha=float(alpha), fit_intercept=False)
-    reg.fit(np.asarray(text_centered_audio, dtype=np.float32), np.asarray(audio_centered, dtype=np.float32))
-    proj = reg.predict(all_t).astype(np.float32)
+    reg.fit(x_train, y_train)
+    proj = np.nan_to_num(reg.predict(all_t).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     norms = np.linalg.norm(proj, axis=1, keepdims=True)
     norms = np.where(norms > 1e-8, norms, 1.0)
     return (proj / norms).astype(np.float32)
 
 
-def _load_clap_audio_cache(cache_path):
+def _load_clap_audio_cache(cache_path, expected_model_id=None):
     import numpy as np
 
     out = {}
     if not os.path.exists(cache_path):
         return out
+    target_id = str(expected_model_id or getattr(config, "CLAP_MODEL_ID", "laion/clap-htsat-unfused")).strip()
     try:
         with np.load(cache_path, allow_pickle=False) as d:
+            if "model_id" in d:
+                cached_id = d["model_id"]
+                if hasattr(cached_id, "item"):
+                    cached_id = cached_id.item()
+                if str(cached_id or "").strip() != target_id:
+                    return {}
             fps = d["fingerprints"]
             vecs = d["vectors"]
             if len(fps) == len(vecs):
                 for fp, vec in zip(fps, vecs):
-                    out[str(fp)] = np.asarray(vec, dtype=np.float32)
+                    arr = np.asarray(vec, dtype=np.float32)
+                    if arr.ndim == 1 and np.all(np.isfinite(arr)):
+                        out[str(fp)] = arr
     except Exception:
         return {}
     return out
 
 
-def _save_clap_audio_cache(cache_path, cache_dict):
+def _save_clap_audio_cache(cache_path, cache_dict, model_id=None):
     import numpy as np
 
     if not cache_dict:
         return
-    fps = np.array(list(cache_dict.keys()))
-    vecs = np.vstack([np.asarray(cache_dict[k], dtype=np.float32) for k in cache_dict]).astype(np.float32)
+    valid_fps = []
+    valid_vecs = []
+    expected_dim = None
+    for k, raw_v in cache_dict.items():
+        arr = np.asarray(raw_v, dtype=np.float32).reshape(-1)
+        if arr.size == 0 or not np.all(np.isfinite(arr)):
+            continue
+        if expected_dim is None:
+            expected_dim = arr.size
+        if arr.size != expected_dim:
+            continue
+        valid_fps.append(str(k))
+        valid_vecs.append(arr)
+    if not valid_vecs:
+        return
+    target_id = str(model_id or getattr(config, "CLAP_MODEL_ID", "laion/clap-htsat-unfused")).strip()
+    fps = np.array(valid_fps)
+    vecs = np.vstack(valid_vecs).astype(np.float32)
     with atomic_output_file(cache_path, binary=True) as f:
-        np.savez(f, fingerprints=fps, vectors=vecs)
+        np.savez(f, fingerprints=fps, vectors=vecs, model_id=np.array(target_id))
 
 
 def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
-    """Enrich missing audio/DSP telemetry from Deezer 30s previews and embed via CLAP."""
+    """Enrich missing audio/DSP telemetry from Deezer 30s previews and embed via CLAP with bounded RAM."""
     import threading
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     import numpy as np
     import requests
 
@@ -590,9 +648,22 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
     album_genres_cache = dz.load_deezer_album_genres_cache()
     dsp_cache = dz.load_dsp_cache()
     audio_cache_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clap_audio_cache.npz")
-    raw_audio_cache = _load_clap_audio_cache(audio_cache_path)
+    clap_model_id = getattr(config, "CLAP_MODEL_ID", "laion/clap-htsat-unfused")
+    raw_audio_cache = _load_clap_audio_cache(audio_cache_path, expected_model_id=clap_model_id)
     raw_audio_dirty = False
     cache_lock = threading.Lock()
+    tls = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
+
+    def _get_thread_session():
+        sess = getattr(tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            tls.session = sess
+            with sessions_lock:
+                created_sessions.append(sess)
+        return sess
 
     processor, model, device = get_clap_model()
     print(f"\n[3/4] Fetching Deezer 30s previews & running CLAP + DSP on {len(to_embed_indices)} tracks...")
@@ -605,28 +676,32 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
         tid = track_ids[orig_idx]
         info = metadata[tid]
         name = info.get("name", "")
+        artist_src = info.get("artist_list") or info.get("artists", "")
         artist = info.get("artists", "")
-        fp = get_track_fingerprint(name, artist)
+        fp = get_track_fingerprint(name, artist_src)
 
         with cache_lock:
             cached_dz = deezer_cache.get(fp)
             cached_dsp = dsp_cache.get(fp)
             cached_raw = raw_audio_cache.get(fp)
 
-        if cached_raw is not None and len(cached_raw) == CLAP_DIM:
+        if cached_raw is not None and len(cached_raw) == CLAP_DIM and np.all(np.isfinite(cached_raw)):
             return orig_idx, cached_dz or {}, None, cached_dsp if is_real_audio_features(cached_dsp) else None, cached_raw, fp
 
+        sess = _get_thread_session()
         if cached_dz is None or (isinstance(cached_dz, dict) and not cached_dz.get("found") and cached_dz.get("v") != 2):
-            cached_dz = dz.search_deezer_track(name, artist, cache=None)
-            with cache_lock:
-                deezer_cache[fp] = cached_dz
+            cached_dz = dz.search_deezer_track(name, artist, session=sess, cache=None)
+            if isinstance(cached_dz, dict) and not cached_dz.get("_transient_error"):
+                with cache_lock:
+                    deezer_cache[fp] = cached_dz
 
         wav = None
-        if cached_dz.get("found"):
+        if isinstance(cached_dz, dict) and cached_dz.get("found"):
             wav, fresh_url = dz.download_preview_waveform(
                 cached_dz.get("preview_url", ""),
                 deezer_id=cached_dz.get("deezer_id"),
                 target_sr=48000,
+                session=sess,
             )
             if fresh_url and fresh_url != cached_dz.get("preview_url"):
                 with cache_lock:
@@ -638,60 +713,98 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
             dsp_af = cached_dsp
         elif wav is not None:
             try:
-                dsp_af = dz.extract_dsp_audio_features(wav, sr=48000, deezer_bpm=cached_dz.get("bpm"))
-                with cache_lock:
-                    dsp_cache[fp] = dsp_af
+                dsp_af = dz.extract_dsp_audio_features(wav, sr=48000, deezer_bpm=(cached_dz or {}).get("bpm"))
+                if is_real_audio_features(dsp_af):
+                    with cache_lock:
+                        dsp_cache[fp] = dsp_af
             except Exception:
                 dsp_af = None
 
-        return orig_idx, cached_dz, wav, dsp_af, None, fp
+        return orig_idx, cached_dz or {}, wav, dsp_af, None, fp
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(_fetch_track_audio, orig_idx) for orig_idx in to_embed_indices]
-        done_cnt = 0
-        total_cnt = len(to_embed_indices)
-        for fut in as_completed(futures):
-            done_cnt += 1
-            orig_idx, dz_info, wav, dsp_af, cached_raw, fp = fut.result()
-            tid = track_ids[orig_idx]
-            info = metadata[tid]
+    # Bounded sliding window (max 8 waveforms in flight) prevents OOM on large libraries
+    max_in_flight = 8
+    done_cnt = 0
+    total_cnt = len(to_embed_indices)
+    idx_iter = iter(to_embed_indices)
+    in_flight = {}
 
-            if dz_info.get("found"):
-                rel_date = str(dz_info.get("release_date") or "")[:4]
-                if not info.get("year") and rel_date.isdigit():
-                    info["year"] = rel_date
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for _ in range(min(max_in_flight, total_cnt)):
+                nxt = next(idx_iter, None)
+                if nxt is not None:
+                    in_flight[pool.submit(_fetch_track_audio, nxt)] = nxt
 
-            if not is_real_audio_features(info.get("audio_features")) and is_real_audio_features(dsp_af):
-                info["audio_features"] = dsp_af
+            while in_flight:
+                done_set, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_set:
+                    fallback_idx = in_flight.pop(fut)
+                    done_cnt += 1
+                    try:
+                        orig_idx, dz_info, wav, dsp_af, cached_raw, fp = fut.result()
+                    except Exception:
+                        text_fallback_indices.append(fallback_idx)
+                        nxt = next(idx_iter, None)
+                        if nxt is not None:
+                            in_flight[pool.submit(_fetch_track_audio, nxt)] = nxt
+                        continue
 
-            if cached_raw is not None:
-                audio_vectors[orig_idx] = cached_raw
-                audio_indices.append(orig_idx)
-                info["embed_source"] = "clap_audio"
-            elif wav is not None:
-                try:
-                    vec = embed_audio_waveform(wav, processor, model, device=device, max_windows=3, sr=48000)
-                    audio_vectors[orig_idx] = vec
-                    audio_indices.append(orig_idx)
-                    info["embed_source"] = "clap_audio"
-                    raw_audio_cache[fp] = vec
-                    raw_audio_dirty = True
-                except Exception:
-                    text_fallback_indices.append(orig_idx)
-            else:
-                text_fallback_indices.append(orig_idx)
+                    tid = track_ids[orig_idx]
+                    info = metadata[tid]
 
-            if done_cnt % 50 == 0 or done_cnt == total_cnt:
-                print(
-                    f"      ... processed {done_cnt}/{total_cnt} tracks "
-                    f"(audio: {len(audio_indices)}, text fallback: {len(text_fallback_indices)})",
-                    flush=True,
-                )
+                    if dz_info.get("found"):
+                        rel_date = str(dz_info.get("release_date") or "")[:4]
+                        if not info.get("year") and rel_date.isdigit():
+                            info["year"] = rel_date
 
-    dz.save_deezer_cache(deezer_cache)
-    dz.save_dsp_cache(dsp_cache)
-    if raw_audio_dirty:
-        _save_clap_audio_cache(audio_cache_path, raw_audio_cache)
+                    if not is_real_audio_features(info.get("audio_features")) and is_real_audio_features(dsp_af):
+                        info["audio_features"] = dsp_af
+
+                    if cached_raw is not None:
+                        audio_vectors[orig_idx] = cached_raw
+                        audio_indices.append(orig_idx)
+                        info["embed_source"] = "clap_audio"
+                    elif wav is not None:
+                        try:
+                            vec = embed_audio_waveform(wav, processor, model, device=device, max_windows=3, sr=48000)
+                            if vec is not None and len(vec) == CLAP_DIM and np.all(np.isfinite(vec)):
+                                audio_vectors[orig_idx] = vec
+                                audio_indices.append(orig_idx)
+                                info["embed_source"] = "clap_audio"
+                                with cache_lock:
+                                    raw_audio_cache[fp] = vec
+                                raw_audio_dirty = True
+                            else:
+                                text_fallback_indices.append(orig_idx)
+                        except Exception:
+                            text_fallback_indices.append(orig_idx)
+                    else:
+                        text_fallback_indices.append(orig_idx)
+
+                    # Release waveform reference immediately before submitting next download
+                    wav = None
+                    nxt = next(idx_iter, None)
+                    if nxt is not None:
+                        in_flight[pool.submit(_fetch_track_audio, nxt)] = nxt
+
+                    if done_cnt % 50 == 0 or done_cnt == total_cnt:
+                        print(
+                            f"      ... processed {done_cnt}/{total_cnt} tracks "
+                            f"(audio: {len(audio_indices)}, text fallback: {len(text_fallback_indices)})",
+                            flush=True,
+                        )
+    finally:
+        for s in created_sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+        with cache_lock:
+            dz.save_deezer_cache(deezer_cache)
+            dz.save_dsp_cache(dsp_cache)
+            if raw_audio_dirty:
+                _save_clap_audio_cache(audio_cache_path, raw_audio_cache, model_id=clap_model_id)
 
     # Tier 2: Enrich tracks missing native provider genres using Deezer editorial album genres (cached per album_id)
     track_macro_hints = {}
@@ -718,11 +831,11 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
 
     if album_ids_to_fetch:
         print(f"      🏷️ Fetching Deezer editorial album genres for {len(album_ids_to_fetch)} unique albums...")
-        sess_g = requests.Session()
-        for done_a, aid_str in enumerate(album_ids_to_fetch, 1):
-            dz.fetch_deezer_album_genres(aid_str, session=sess_g, cache=album_genres_cache)
-            if done_a % 100 == 0 or done_a == len(album_ids_to_fetch):
-                print(f"      ... fetched {done_a}/{len(album_ids_to_fetch)} album genres", flush=True)
+        with requests.Session() as sess_g:
+            for done_a, aid_str in enumerate(album_ids_to_fetch, 1):
+                dz.fetch_deezer_album_genres(aid_str, session=sess_g, cache=album_genres_cache)
+                if done_a % 100 == 0 or done_a == len(album_ids_to_fetch):
+                    print(f"      ... fetched {done_a}/{len(album_ids_to_fetch)} album genres", flush=True)
         dz.save_deezer_album_genres_cache(album_genres_cache)
 
     # Apply Deezer editorial genres -> universal macro-genres
@@ -800,7 +913,7 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
 
         w_text = float(getattr(config, "CLAP_TEXT_BLEND_WEIGHT", 0.28))
         ridge_alpha = float(getattr(config, "CLAP_RIDGE_ALPHA", 15.0))
-        if audio_indices:
+        if len(audio_indices) >= 3:
             audio_mat = np.vstack([audio_vectors[i] for i in audio_indices])
             audio_centered = _center_and_normalize(audio_mat)
             text_centered_audio = np.vstack([text_centered[pos_by_idx[i]] for i in audio_indices])
@@ -814,6 +927,12 @@ def _enrich_and_embed_clap(to_embed_indices, docs, track_ids, metadata):
                 if b_norm > 1e-8:
                     blended = blended / b_norm
                 result_vecs[orig_idx] = blended.astype(np.float32)
+        elif audio_indices:
+            text_aligned = text_centered
+            for orig_idx in audio_indices:
+                a_vec = np.nan_to_num(np.asarray(audio_vectors[orig_idx], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+                a_norm = float(np.linalg.norm(a_vec))
+                result_vecs[orig_idx] = (a_vec / a_norm if a_norm > 1e-8 else a_vec).astype(np.float32)
         else:
             text_aligned = text_centered
 
@@ -920,21 +1039,33 @@ def main():
         cached = cached_vectors.get(tid)
         if cached and cached[0] == cur_hash and len(cached[1]) == expected_dim:
             final_rows[idx] = cached[1]
-            prev_info = cached[2]
-            if not is_real_audio_features(metadata[tid].get("audio_features")) and is_real_audio_features(prev_info.get("audio_features")):
-                metadata[tid]["audio_features"] = prev_info["audio_features"]
-            if not (metadata[tid].get("genres") or "").strip() and (prev_info.get("genres") or "").strip():
-                metadata[tid]["genres"] = prev_info["genres"]
-            if prev_info.get("embed_source"):
-                metadata[tid]["embed_source"] = prev_info["embed_source"]
             reused_count += 1
         else:
             to_embed_indices.append(idx)
 
     # Centering and Ridge alignment depend on the whole library, not just changed tracks.
-    if backend == "clap" and (to_embed_indices or cached_vectors.keys() != set(track_ids)):
+    clap_full_rebuild = backend == "clap" and (bool(to_embed_indices) or cached_vectors.keys() != set(track_ids))
+    if clap_full_rebuild:
         to_embed_indices = list(range(len(track_ids)))
         reused_count = 0
+    else:
+        for idx, tid in enumerate(track_ids):
+            if idx in to_embed_indices:
+                continue
+            cached = cached_vectors.get(tid)
+            if not cached:
+                continue
+            prev_info = cached[2]
+            if not is_real_audio_features(metadata[tid].get("audio_features")) and is_real_audio_features(prev_info.get("audio_features")):
+                metadata[tid]["audio_features"] = prev_info["audio_features"]
+            if not (metadata[tid].get("genres") or "").strip() and (prev_info.get("genres") or "").strip():
+                metadata[tid]["genres"] = prev_info["genres"]
+            if not (metadata[tid].get("macro_genre") or "").strip() and (prev_info.get("macro_genre") or "").strip():
+                metadata[tid]["macro_genre"] = prev_info["macro_genre"]
+            if not (metadata[tid].get("year") or "").strip() and (prev_info.get("year") or "").strip():
+                metadata[tid]["year"] = prev_info["year"]
+            if prev_info.get("embed_source"):
+                metadata[tid]["embed_source"] = prev_info["embed_source"]
 
     if reused_count > 0:
         print(f"      ⚡ Incremental Cache: Reused {reused_count} unchanged track vectors ({len(to_embed_indices)} new/updated).")
@@ -975,10 +1106,25 @@ def main():
                             return_tensors="pt",
                         )
 
-                    model_output = model(**encoded_input)
+                    try:
+                        model_output = model(**encoded_input)
+                    except Exception as rt_exc:
+                        if not getattr(model, "is_pytorch_fallback", False):
+                            print(f"      ⚠️ OpenVINO runtime inference error ({rt_exc}); switching to PyTorch CPU fallback...")
+                            from transformers import AutoModel
+
+                            model = AutoModel.from_pretrained(MODEL_ID)
+                            model.eval()
+                            model.is_static_npu = False
+                            model.is_pytorch_fallback = True
+                            is_static = False
+                            model_output = model(**encoded_input)
+                        else:
+                            raise
                     sentence_embeddings = mean_pooling(model_output, encoded_input["attention_mask"])
                     sentence_embeddings = torch.nn.functional.normalize(sentence_embeddings, p=2, dim=1)
-                    embedded_chunks.append(sentence_embeddings.detach().cpu().numpy())
+                    arr_chunk = np.nan_to_num(sentence_embeddings.detach().cpu().numpy(), nan=0.0, posinf=0.0, neginf=0.0)
+                    embedded_chunks.append(arr_chunk)
 
                     if (i > 0 and i % 160 == 0) or (i + batch_size >= len(to_embed_docs)):
                         print(f"      ... embedded {min(i + batch_size, len(to_embed_docs))} / {len(to_embed_docs)} tracks")
@@ -990,7 +1136,7 @@ def main():
     else:
         print(f"\n[3/4] ⚡ All track vectors unchanged — skipping {backend.upper()} inference!")
 
-    base_embeddings = np.vstack(final_rows)
+    base_embeddings = np.nan_to_num(np.vstack(final_rows).astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     embeddings_matrix = base_embeddings
     if coocc_weight > 0.0:
         print(f"      🎚️ Blending soft playlist co-occurrence (weight={coocc_weight:.2f}, catch-all>{int(catchall_ratio*100)}%)...")
