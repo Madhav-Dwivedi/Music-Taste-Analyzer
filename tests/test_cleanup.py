@@ -90,7 +90,8 @@ class TestAtomicOutput(unittest.TestCase):
                     stream.write(b"partial")
                     raise ValueError("interrupted")
             self.assertEqual(target.read_bytes(), b"original")
-            with patch.object(utils, "_replace_with_retry", side_effect=PermissionError):
+            import core.io_utils
+            with patch.object(core.io_utils, "_replace_with_retry", side_effect=PermissionError):
                 with self.assertRaises(PermissionError):
                     utils.atomic_write_text(target, "replacement")
             self.assertEqual(target.read_bytes(), b"original")

@@ -5,13 +5,12 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from utils import (
-    fetch_playlist_items_2026,
-    get_disliked_sets,
-    get_track_fingerprint,
-    is_real_audio_features,
-    load_json_safe,
-    replace_spotify_playlist_items,
+from core.io_utils import load_json_safe
+from core.playlist_utils import get_track_fingerprint, is_real_audio_features
+from core.preferences import get_disliked_sets
+from core.spotify_helpers import (
+    fetch_playlist_raw_entries_2026,
+    remove_spotify_playlist_positions,
 )
 
 
@@ -43,12 +42,20 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
     profile_af = profile.get("audio_features") or {}
     disliked_ids, disliked_fps = get_disliked_sets()
 
+    # Aggregate multi-ID history entries sharing the same fingerprint instead of overwriting
     history_by_fp = {}
     for key, rec in history.items():
         if isinstance(rec, dict):
             fp = rec.get("fingerprint") or get_track_fingerprint(rec.get("track_name", ""), rec.get("artist_name", ""))
-            if fp:
-                history_by_fp[fp] = rec
+            if not fp:
+                continue
+            plays = int(rec.get("play_count", 0) or 0)
+            skips = int(rec.get("skip_count", 0) or 0)
+            if fp not in history_by_fp:
+                history_by_fp[fp] = {"play_count": plays, "skip_count": skips}
+            else:
+                history_by_fp[fp]["play_count"] += plays
+                history_by_fp[fp]["skip_count"] += skips
 
     playlist_duplicates = []
     chronically_skipped = []
@@ -60,11 +67,12 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
     total_extra_dups = 0
 
     playlists = profile.get("playlists") or []
-    for pl in playlists:
+    for pl_idx, pl in enumerate(playlists):
         if not isinstance(pl, dict):
             continue
         pl_id = pl.get("id")
         pl_name = pl.get("name") or "Untitled Playlist"
+        pl_key = pl_id or f"{pl_name}#{pl_idx}"
         tracks = pl.get("tracks") or []
 
         fp_groups = {}
@@ -75,7 +83,7 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
             t_name = t.get("name") or "Unknown"
             artists_list = [a.get("name") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name")]
             artists_str = ", ".join(artists_list) if artists_list else "Unknown"
-            fp = get_track_fingerprint(t_name, artists_str)
+            fp = get_track_fingerprint(t_name, artists_list or artists_str)
 
             unique_tids.add(tid)
             if is_real_audio_features(profile_af.get(tid)) or is_real_audio_features(rb_cache.get(tid)):
@@ -90,15 +98,15 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
                 }
             )
 
-            h_rec = history.get(tid) or history_by_fp.get(fp)
+            h_rec = history_by_fp.get(fp) or history.get(tid)
             if isinstance(h_rec, dict):
                 plays = int(h_rec.get("play_count", 0) or 0)
                 skips = int(h_rec.get("skip_count", 0) or 0)
                 total = plays + skips
                 if skips >= 5 and total > 0:
                     ratio = skips / float(total)
-                    if ratio >= 0.70 and (pl_name, tid) not in seen_skipped:
-                        seen_skipped.add((pl_name, tid))
+                    if ratio >= 0.70 and (pl_key, tid) not in seen_skipped:
+                        seen_skipped.add((pl_key, tid))
                         chronically_skipped.append(
                             {
                                 "playlist_id": pl_id,
@@ -112,8 +120,8 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
                             }
                         )
 
-            if (tid in disliked_ids or fp in disliked_fps) and (pl_name, tid) not in seen_disliked:
-                seen_disliked.add((pl_name, tid))
+            if (tid in disliked_ids or fp in disliked_fps) and (pl_key, tid) not in seen_disliked:
+                seen_disliked.add((pl_key, tid))
                 disliked_in_playlists.append(
                     {
                         "playlist_id": pl_id,
@@ -158,30 +166,45 @@ def analyze_library_hygiene(stage1_dir=None, stage2_dir=None):
 
 
 def dedupe_spotify_playlist(sp, playlist_id):
-    """Remove duplicate track fingerprints from a user-owned Spotify playlist while preserving order."""
+    """
+    Remove duplicate track fingerprints from a user-owned Spotify playlist by exact position,
+    preserving track order, local files, and podcast episodes untouched.
+    """
     if not playlist_id:
         raise ValueError("playlist_id is required.")
-    items = fetch_playlist_items_2026(sp, playlist_id, limit=50)
+    raw_entries, snapshot_id = fetch_playlist_raw_entries_2026(sp, playlist_id, limit=50)
     seen_fps = set()
-    kept_uris = []
-    for t in items:
-        tid = t.get("id")
-        if not tid:
-            continue
-        artists = [a.get("name") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name")]
-        fp = get_track_fingerprint(t.get("name", ""), artists)
-        if fp in seen_fps:
-            continue
-        seen_fps.add(fp)
-        kept_uris.append(f"spotify:track:{tid}")
+    dup_positions = []
+    preserved_non_tracks = 0
+    track_count = 0
 
-    removed_count = len(items) - len(kept_uris)
-    if removed_count > 0:
-        replace_spotify_playlist_items(sp, playlist_id, kept_uris)
+    for pos, entry in enumerate(raw_entries):
+        track_obj = entry.get("track") or entry.get("item") or (entry if "name" in entry else None)
+        if not isinstance(track_obj, dict):
+            continue
+        if track_obj.get("is_local") or track_obj.get("type") == "episode":
+            preserved_non_tracks += 1
+            continue
+        tid = track_obj.get("id")
+        if not tid or not track_obj.get("name"):
+            continue
+        track_count += 1
+        artists = [a.get("name") for a in (track_obj.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+        fp = get_track_fingerprint(track_obj.get("name", ""), artists)
+        if fp in seen_fps:
+            uri = track_obj.get("uri") or f"spotify:track:{tid}"
+            dup_positions.append((uri, pos))
+        else:
+            seen_fps.add(fp)
+
+    removed_count = 0
+    if dup_positions:
+        removed_count = remove_spotify_playlist_positions(sp, playlist_id, dup_positions, snapshot_id=snapshot_id)
 
     return {
         "playlist_id": playlist_id,
-        "original_count": len(items),
-        "kept_count": len(kept_uris),
+        "original_count": track_count,
+        "kept_count": track_count - removed_count,
         "removed_count": removed_count,
+        "preserved_non_track_items": preserved_non_tracks,
     }

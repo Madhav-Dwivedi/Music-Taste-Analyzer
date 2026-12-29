@@ -453,7 +453,10 @@ class TestLLMParserAndDiscoveryEngine(unittest.TestCase):
         )
         self.assertTrue(ok)
         sp.current_user_playlist_create.assert_called_once()
-        sp.playlist_add_items.assert_called_once_with("newpl", ["spotify:track:4cOdK2wGLETKBW3PvgPWqT"])
+        sp._post.assert_called_once_with(
+            "playlists/newpl/items",
+            payload={"uris": ["spotify:track:4cOdK2wGLETKBW3PvgPWqT"]},
+        )
 
 
 class TestClustererAndVisualizer(unittest.TestCase):

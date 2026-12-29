@@ -463,7 +463,8 @@ class TestNewStudioUpgrades(unittest.TestCase):
             self.assertEqual(deduped["original_count"], 3)
             self.assertEqual(deduped["kept_count"], 2)
             self.assertEqual(deduped["removed_count"], 1)
-            mock_sp._put.assert_called_once()
+            mock_sp._delete.assert_called_once()
+            mock_sp._put.assert_not_called()
 
     def test_clusterer_era_filter_and_refinement_parser(self):
         track_ids = ["t_old", "t_new", "t_nodate"]
